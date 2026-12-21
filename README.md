@@ -151,6 +151,7 @@ The ecosystems below are **just samples** that ship in [`app/content/ecosystems/
 For a platform aimed at high-stakes work, security is a first-class concern:
 
 - **Auth & authz:** Amazon Cognito for authentication; Amazon Verified Permissions (Cedar) for per-ecosystem authorization.
+- **Ecosystem write access:** modifying an ecosystem (save, deploy, optimizer patch, file library) is limited to its owner or an admin. Ownerless and platform ecosystems are admin-only. If you upgrade an existing deployment, run `scripts/backfill-ecosystem-owners.py` (dry run by default) to restore missing `owner` fields.
 - **Network:** control-plane Lambdas run in a **VPC** (private subnets); the frontend sits behind **CloudFront + WAF**; S3 is private with Origin Access Control.
 - **Grounding:** a **Bedrock Guardrail** (contextual grounding) plus external web cross-checks.
 - **Secrets:** **none in the repo or env files** — credentials live in the AgentCore Identity token vault / Secrets Manager.

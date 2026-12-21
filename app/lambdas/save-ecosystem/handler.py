@@ -198,8 +198,35 @@ def handler(event, context):
             _b = {}
         if _b.get("action") == "promote_template":
             return promote_template(eco_id, event)
+        denied = _authorize_deploy(eco_id, event)
+        if denied:
+            return denied
         return deploy_state_machine(eco_id)
     return save_yaml(eco_id, event)
+
+
+def _authorize_deploy(eco_id, event):
+    """Owner-or-admin gate for POST /api/ecosystems/{id}/deploy. Returns an error response,
+    or None when allowed. Internal Lambda-to-Lambda recompiles (no API Gateway
+    requestContext, IAM-authenticated) bypass it."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl, is_direct_invoke
+    if is_direct_invoke(event):
+        return None
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return response({"error": "Unauthorized"}, 401)
+    try:
+        acl = load_ecosystem_acl(s3, BUCKET, eco_id)
+    except Exception as e:
+        return response({"error": f"Failed to read ecosystem: {str(e)[:200]}"}, 500)
+    if not acl["exists"]:
+        return response({"error": "Ecosystem not found"}, 404)
+    if not can_modify_ecosystem(user, acl):
+        return response({"error": "Only the owner or an admin can deploy this ecosystem"}, 403)
+    return None
 
 
 def _slugify(s):
@@ -245,7 +272,7 @@ def promote_template(eco_id, event):
     if bool(cfg.get("platform")):
         return response({"error": "Platform ecosystems are read-only via API."}, 403)
     owner = cfg.get("owner", "")
-    if owner and owner != user["user_id"] and not _is_admin(user):
+    if (not owner or owner != user["user_id"]) and not _is_admin(user):
         return response({"error": "Only the owner or an admin can promote a template"}, 403)
 
     agents = cfg.get("agents")
@@ -409,8 +436,19 @@ def save_yaml(eco_id, event):
             pass
     else:
         # On update, verify user is owner or admin
-        if existing_owner and existing_owner != user["user_id"] and not _is_admin(user):
+        # An ecosystem with no recorded owner is admin-only (fail closed).
+        if (not existing_owner or existing_owner != user["user_id"]) and not _is_admin(user):
             return response({"error": "Only the owner or an admin can edit this ecosystem"}, 403)
+        # Ownership is server-controlled: keep the stored owner whatever the client sent
+        # (the builder UI omits `owner`, which would otherwise erase it on every re-save).
+        if existing_owner:
+            try:
+                _p = yaml.safe_load(yaml_content) or {}
+                if isinstance(_p, dict) and _p.get("owner") != existing_owner:
+                    _p["owner"] = existing_owner
+                    yaml_content = yaml.dump(_p, default_flow_style=False, sort_keys=False)
+            except yaml.YAMLError:
+                pass
 
     # Strip any injected platform agents (challenger/report/checkpoints) from the
     # YAML before storing — they are compiler-injected at deploy time, must never

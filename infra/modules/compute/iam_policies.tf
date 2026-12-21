@@ -250,6 +250,10 @@ resource "aws_iam_role_policy" "presign_upload" {
     Version = "2012-10-17"
     Statement = [
       { Effect = "Allow", Action = ["s3:PutObject"], Resource = ["${var.ecosystems_bucket_arn}/*", "${var.runs_bucket_arn}/*"] },
+      # Read ecosystem YAML to authorize the caller as owner/admin before signing; ListBucket
+      # makes a missing key return NoSuchKey (404) instead of AccessDenied.
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.ecosystems_bucket_arn}/ecosystems/*"] },
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.ecosystems_bucket_arn] },
     ]
   })
 }

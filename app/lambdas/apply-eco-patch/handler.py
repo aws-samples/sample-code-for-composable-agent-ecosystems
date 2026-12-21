@@ -43,8 +43,13 @@ import os
 import re
 from typing import Dict, List, Tuple
 
+import sys
+
 import boto3
 import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_modify_ecosystem
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 ECOSYSTEMS_BUCKET = os.environ["ECOSYSTEMS_BUCKET"]
@@ -212,6 +217,11 @@ def _response(status: int, body: Dict) -> Dict:
 
 def handler(event, context):
     try:
+        user = require_auth(event)
+    except PermissionError:
+        return _response(401, {"error": "Unauthorized"})
+
+    try:
         req = json.loads(event.get("body") or "{}")
     except json.JSONDecodeError:
         return _response(400, {"error": "Invalid JSON body"})
@@ -220,34 +230,51 @@ def handler(event, context):
     new_yaml = req.get("new_yaml") or ""
     approved_ids = req.get("approved_change_ids") or []
     optimizer_session_id = req.get("optimizer_session_id") or ""
-    applied_by = req.get("applied_by") or "operator"
+    # Identity comes from the verified token, never from the request body.
+    applied_by = user.get("email") or user["user_id"]
 
     if not target_eco_id:
         return _response(400, {"error": "target_ecosystem_id is required"})
     if not new_yaml:
         return _response(400, {"error": "new_yaml is required"})
+    if "/" in target_eco_id or ".." in target_eco_id:
+        return _response(400, {"error": "Invalid target_ecosystem_id"})
 
     # Validate the proposed YAML
     ok, err, cfg = _validate_new_yaml(new_yaml, target_eco_id)
     if not ok:
         return _response(400, {"error": err})
 
-    # Refuse to apply onto a platform ecosystem (read-only)
+    # Authorize: only the owner or an admin may overwrite an ecosystem. Platform and
+    # ownerless ecosystems are admin-only (fail closed).
     try:
         current = _read_current_yaml(target_eco_id)
         current_cfg = yaml.safe_load(current) or {}
-        if current_cfg.get("platform"):
-            return _response(403, {
-                "error": "Cannot apply patches to a platform ecosystem.",
-                "detail": (
-                    f"'{target_eco_id}' is platform-managed. Edit the source "
-                    "in ecosystems/_platform/ and redeploy."
-                ),
-            })
     except s3.exceptions.NoSuchKey:
         return _response(404, {"error": f"Target ecosystem not found: {target_eco_id}"})
     except Exception as e:
         return _response(500, {"error": f"Failed to read current YAML: {e}"})
+
+    current_owner = str(current_cfg.get("owner") or "")
+    acl = {"owner": current_owner, "platform": bool(current_cfg.get("platform"))}
+    if acl["platform"]:
+        return _response(403, {
+            "error": "Cannot apply patches to a platform ecosystem.",
+            "detail": (
+                f"'{target_eco_id}' is platform-managed. Edit the source "
+                "in ecosystems/_platform/ and redeploy."
+            ),
+        })
+    if not can_modify_ecosystem(user, acl):
+        return _response(403, {"error": "Only the owner or an admin can apply patches to this ecosystem"})
+
+    # Ownership is server-controlled: the patch can never change `owner`.
+    if str(cfg.get("owner") or "") != current_owner:
+        if current_owner:
+            cfg["owner"] = current_owner
+        else:
+            cfg.pop("owner", None)
+        new_yaml = yaml.dump(cfg, default_flow_style=False, sort_keys=False)
 
     # 1. Snapshot current YAML to _versions/ prefix (keeps ecosystems/ clean)
     snapshot_version = _next_snapshot_version(target_eco_id)

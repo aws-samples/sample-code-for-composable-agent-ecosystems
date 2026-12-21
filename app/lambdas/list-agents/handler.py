@@ -1,11 +1,19 @@
 """List all agents from all ecosystem YAMLs in S3."""
-import os, json, boto3, yaml
+import os, sys, json, boto3, yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, is_admin
 
 BUCKET = os.environ["ECOSYSTEMS_BUCKET"]
 # Amazon S3 client
 s3 = boto3.client("s3")
 
 def handler(event, context):
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return {"statusCode": 401, "headers": {"Access-Control-Allow-Origin": os.environ.get("CORS_ORIGIN", "*")}, "body": json.dumps({"message": "Unauthorized"})}
+    admin = is_admin(user)
     resp = s3.list_objects_v2(Bucket=BUCKET, Prefix="ecosystems/")
     agents = []
     for obj in resp.get("Contents", []):
@@ -13,6 +21,12 @@ def handler(event, context):
         if not key.endswith(".yaml"): continue
         body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
         config = yaml.safe_load(body)
+        if not isinstance(config, dict):
+            continue
+        # Hide other users' private ecosystems. Visible: platform, ownerless (legacy), own, or admin.
+        owner = config.get("owner") or ""
+        if not (admin or config.get("platform") or not owner or owner == user["user_id"]):
+            continue
         ecosystem_name = config.get("ecosystem", {}).get("name", key.split("/")[-1].replace(".yaml", ""))
         for agent in config.get("agents", []):
             agents.append({
