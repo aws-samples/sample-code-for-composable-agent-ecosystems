@@ -1,5 +1,8 @@
 """Presign upload — generates presigned PUT URLs for file uploads."""
-import os, json, boto3, uuid
+import os, json, sys, boto3, uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl
 
 ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 RUNS_BUCKET = os.environ.get("RUNS_BUCKET", "")
@@ -30,6 +33,11 @@ def handler(event, context):
     if event.get("httpMethod") == "OPTIONS":
         return {"statusCode": 200, "headers": CORS, "body": ""}
 
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return resp({"error": "Unauthorized"}, 401)
+
     body = json.loads(event.get("body", "{}"))
     filename = body.get("filename", "")
     ecosystem_id = body.get("ecosystemId", "")
@@ -56,6 +64,17 @@ def handler(event, context):
 
     if not bucket:
         return resp({"error": "Storage bucket not configured"}, 500)
+
+    # Ecosystem library uploads require owner-or-admin on the target ecosystem.
+    if file_type == "ecosystem":
+        try:
+            acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, ecosystem_id)
+        except Exception as e:
+            return resp({"error": str(e)[:300]}, 500)
+        if not acl["exists"]:
+            return resp({"error": "Ecosystem not found"}, 404)
+        if not can_modify_ecosystem(user, acl):
+            return resp({"error": "Only the owner or an admin can upload files to this ecosystem"}, 403)
 
     # Generate presigned PUT URL
     presigned_url = s3.generate_presigned_url(

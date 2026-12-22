@@ -42,6 +42,8 @@ const sidebars: SidebarsConfig = {
       label: 'Demos',
       items: [
         'demos/buyer-side-property-report',
+        'demos/architecture-review-board',
+        'demos/accelerated-genai-security-assessment',
       ],
     },
     {

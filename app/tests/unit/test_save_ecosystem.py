@@ -61,7 +61,8 @@ def _event(eco_id, path, body=None, claims=None):
 def test_handler_routes_deploy_path_to_deploy(save_eco, monkeypatch):
     called = {}
     monkeypatch.setattr(save_eco, "deploy_state_machine", lambda eid: called.setdefault("eid", eid) or save_eco.response({"deployed": True}))
-    save_eco.handler(_event("eco-x", "/api/ecosystems/eco-x/deploy"), None)
+    _put(save_eco, "eco-x", "owner: u1\necosystem:\n  name: eco-x\n")
+    save_eco.handler(_event("eco-x", "/api/ecosystems/eco-x/deploy", claims={"sub": "u1"}), None)
     assert called["eid"] == "eco-x"
 
 

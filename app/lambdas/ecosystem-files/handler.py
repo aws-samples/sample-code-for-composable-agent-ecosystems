@@ -1,5 +1,8 @@
 """Ecosystem Files API — list, delete, update metadata for ecosystem file library."""
-import os, json, boto3
+import os, json, sys, boto3
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl
 
 BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 REGION = os.environ.get("AWS_REGION", "us-east-1")
@@ -20,6 +23,21 @@ def handler(event, context):
 
     if not eco_id:
         return resp({"error": "ecosystem id required"}, 400)
+
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return resp({"error": "Unauthorized"}, 401)
+
+    # Owner-or-admin only (read included). Ownerless and platform ecosystems are admin-only.
+    try:
+        acl = load_ecosystem_acl(s3, BUCKET, eco_id)
+    except Exception as e:
+        return resp({"error": str(e)[:300]}, 500)
+    if not acl["exists"]:
+        return resp({"error": "Ecosystem not found"}, 404)
+    if not can_modify_ecosystem(user, acl):
+        return resp({"error": "Only the owner or an admin can access this ecosystem's files"}, 403)
 
     prefix = f"ecosystems/{eco_id}/files/"
 
