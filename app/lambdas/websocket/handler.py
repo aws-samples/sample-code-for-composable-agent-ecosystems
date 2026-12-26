@@ -10,7 +10,7 @@ import uuid
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import write_run_owner, can_access_run, can_modify_ecosystem, load_ecosystem_acl
+from auth import write_run_owner, can_access_run, can_modify_ecosystem, load_ecosystem_acl, is_direct_invoke, single_tenant
 
 # Non-sensitive resource configuration (no secrets in env vars)
 CONNECTIONS_TABLE = os.environ["CONNECTIONS_TABLE"]
@@ -323,7 +323,7 @@ def on_launch(connection_id, event):
         return {"statusCode": 500, "body": "authorization check failed"}
     if not acl["exists"]:
         return {"statusCode": 404, "body": "Ecosystem not found"}
-    if not (acl["platform"] or can_modify_ecosystem(_user_from_claims(claims), acl)):
+    if not (acl["platform"] or single_tenant() or can_modify_ecosystem(_user_from_claims(claims), acl)):
         return {"statusCode": 403, "body": "Not allowed to run this ecosystem"}
 
     # Record the launcher so run-artifact / gate-decision / runs-api can authorize them.
@@ -494,6 +494,11 @@ def on_quorum(connection_id, event):
 
 def on_sfn_complete(event):
     """Called by EventBridge or SFN callback when execution finishes."""
+    # Internal callers only (EventBridge / Step Functions invoke the Lambda directly, so the
+    # event has no API Gateway requestContext). A WebSocket client could otherwise push fake
+    # RUN_FINISHED / RUN_ERROR events to any session's subscribers.
+    if not is_direct_invoke(event):
+        return {"statusCode": 403, "body": "internal route"}
     body = json.loads(event.get("body", "{}")) if event.get("body") else event
     session_id = body.get("session_id", "")
     status = body.get("status", "SUCCEEDED")

@@ -1,5 +1,5 @@
 """Presign upload — generates presigned PUT URLs for file uploads."""
-import os, json, sys, boto3, uuid
+import os, re, json, sys, boto3, uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl
@@ -51,6 +51,16 @@ def handler(event, context):
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_FORMATS:
         return resp({"error": f"Unsupported format: .{ext}. Allowed: {', '.join(sorted(ALLOWED_FORMATS))}"}, 400)
+
+    # Run attachments are keyed "<sessionId>/inputs/<filename>" at the top of the runs bucket
+    # (sessionId is a client-generated draft id before launch). Keep both segments to a single
+    # path component so a caller cannot reach into another run's "runs/<session>/" prefix or
+    # any other prefix (e.g. sessionId="runs/<victim-session>").
+    if file_type == "run":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", session_id or "") or session_id in ("runs", "guidance", "evaluations"):
+            return resp({"error": "invalid sessionId"}, 400)
+        if "/" in filename or ".." in filename:
+            return resp({"error": "invalid filename"}, 400)
 
     # Determine S3 key
     if file_type == "ecosystem" and ecosystem_id:

@@ -457,3 +457,106 @@ def test_export_restricted_mode_is_fail_closed_for_ownerless(s3, monkeypatch):
     s3.put_object(Bucket=ECO_BUCKET, Key="ecosystems/legacy.yaml", Body=b"ecosystem:\n  name: L\nagents:\n  - id: a\n")
     r = mod.handler(_ev(MALLORY, {"id": "legacy"}, method="POST"), None)
     assert r["statusCode"] == 403
+
+
+# ── follow-up review fixes ────────────────────────────────────────────────────
+
+EVAL_SESSION = "eval-alice-private-20260101T000000Z-abc123"
+
+
+def test_session_parsing_handles_eval_names_and_trailing_newline():
+    import auth
+    assert auth.ecosystem_id_from_session(EVAL_SESSION) == "alice-private"
+    assert auth.ecosystem_id_from_session("x-0a1b2c3d\n") == ""
+    assert auth.ecosystem_id_from_session("eval-x-20260101T000000Z-abc123\n") == ""
+
+
+def test_eval_run_access_for_owner_only(s3, monkeypatch):
+    import auth
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{EVAL_SESSION}/a1/output.txt", Body=b"eval out")
+    owner, other = {"user_id": "alice", "groups": []}, {"user_id": "mallory", "groups": []}
+    args = (s3, ECO_BUCKET, RUNS_BUCKET, EVAL_SESSION)
+    assert auth.can_access_run(owner, *args, expected_eco_id="alice-private") is True
+    assert auth.can_access_run(other, *args, expected_eco_id="alice-private") is False
+    assert auth.can_access_run(owner, *args, expected_eco_id="mallory-eco") is False
+    # an ecosystem id longer than the 40-char truncation cannot be matched from an eval name
+    long_id = "a" * 41
+    sess = f"eval-{'a' * 40}-20260101T000000Z-abc123"
+    assert auth.can_access_run(owner, s3, ECO_BUCKET, RUNS_BUCKET, sess, expected_eco_id=long_id) is False
+    mod = _load("runs-api", monkeypatch)
+    assert _runs(mod, ALICE, "alice-private", EVAL_SESSION, "/manifest") is not None
+    monkeypatch.setattr(mod, "_manifest", lambda eco, ex: mod._resp(200, {"ok": True}))
+    assert _runs(mod, ALICE, "alice-private", EVAL_SESSION, "/manifest")["statusCode"] == 200
+    assert _runs(mod, MALLORY, "alice-private", EVAL_SESSION, "/manifest")["statusCode"] == 403
+
+
+def test_single_tenant_allows_authenticated_operator(s3, monkeypatch):
+    import auth
+    user = {"user_id": "solo-operator", "groups": []}
+    assert auth.can_access_run(user, s3, ECO_BUCKET, RUNS_BUCKET, SESSION) is False
+    monkeypatch.setenv("TESSERA_SINGLE_TENANT", "true")
+    assert auth.can_access_run(user, s3, ECO_BUCKET, RUNS_BUCKET, SESSION) is True
+    # still bound to the ecosystem in the URL, and still needs a parseable session id
+    assert auth.can_access_run(user, s3, ECO_BUCKET, RUNS_BUCKET, SESSION, expected_eco_id="mallory-eco") is False
+    assert auth.can_access_run(user, s3, ECO_BUCKET, RUNS_BUCKET, "not-a-session") is False
+
+
+def test_run_authz_fails_closed_on_s3_error(s3, monkeypatch):
+    mod = _load("run-artifact", monkeypatch)
+    monkeypatch.setattr(mod, "can_access_run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("s3 down")))
+    assert _artifact(mod, MALLORY)["statusCode"] == 500
+    gate = _load("gate-decision", monkeypatch)
+    monkeypatch.setattr(gate, "can_access_run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("s3 down")))
+    assert _gate(gate, MALLORY, body={"task_token": "t", "decision": "stop"})["statusCode"] == 500
+
+
+def test_gate_decision_scopes_payload_key_and_token(s3, monkeypatch):
+    mod = _load("gate-decision", monkeypatch)
+    sent = []
+    monkeypatch.setattr(mod.sfn, "send_task_success", lambda **k: sent.append(k))
+    monkeypatch.setattr(mod.sfn, "send_task_failure", lambda **k: sent.append(k))
+    s3.put_object(Bucket=RUNS_BUCKET, Key="runs/mallory-eco-0a1b2c3d/secret.json", Body=b'{"leak": true}')
+    base = {"task_token": "tok", "decision": "continue", "agent_id": "a1", "gate_type": "citation"}
+    # alice owns SESSION but points payload_key at another run
+    r = _gate(mod, ALICE, body={**base, "payload_key": "runs/mallory-eco-0a1b2c3d/secret.json"})
+    assert r["statusCode"] == 400 and sent == []
+    assert _gate(mod, ALICE, body={**base, "payload_key": f"runs/{SESSION}/../x.json"})["statusCode"] == 400
+    assert _gate(mod, ALICE, body={**base, "agent_id": "../mallory-eco-0a1b2c3d/a1"})["statusCode"] == 400
+    # a gate record issued with a different token cannot be resolved with this one
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{SESSION}/a1/gate_decision.json", Body=b'{"task_token": "real-token"}')
+    assert _gate(mod, ALICE, body=base)["statusCode"] == 403 and sent == []
+    assert _gate(mod, ALICE, body={**base, "task_token": "real-token", "payload_key": f"runs/{SESSION}/a1/gate_payload.json"})["statusCode"] == 200
+    assert len(sent) == 1
+
+
+def test_presign_upload_run_keys_stay_in_one_segment(s3, monkeypatch):
+    monkeypatch.setenv("RUNS_BUCKET", RUNS_BUCKET)
+    mod = _load("presign-upload", monkeypatch)
+    up = lambda **b: mod.handler(_ev(MALLORY, body={"filename": "f.txt", "type": "run", **b}, method="POST"), None)  # noqa: E731
+    assert up(sessionId="runs/alice-private-0a1b2c3d")["statusCode"] == 400
+    assert up(sessionId="a/b")["statusCode"] == 400
+    assert up(sessionId="guidance")["statusCode"] == 400
+    assert up(sessionId="draft-123", filename="../x.txt")["statusCode"] == 400
+    ok = up(sessionId="draft-123")
+    assert ok["statusCode"] == 200 and json.loads(ok["body"])["key"] == "draft-123/inputs/f.txt"
+
+
+def test_domains_assign_does_not_write_domain_for_non_owner(domains, s3):
+    s3.put_object(Bucket=ECO_BUCKET, Key="ecosystems/mallory-eco.yaml",
+                  Body=b"owner: mallory\necosystem:\n  name: M\nagents: []\n")
+    before = s3.get_object(Bucket=ECO_BUCKET, Key="domains/acme.yaml")["Body"].read()
+    r = domains.handler(_dom_ev(MALLORY, "assign", "acme", {"ecosystem_id": "mallory-eco"}), None)
+    assert r["statusCode"] == 200  # plan is returned for the caller's own ecosystem
+    assert s3.get_object(Bucket=ECO_BUCKET, Key="domains/acme.yaml")["Body"].read() == before
+    r = domains.handler(_dom_ev(ALICE, "assign", "acme", {"ecosystem_id": "alice-private"}), None)
+    assert b"alice-private" in s3.get_object(Bucket=ECO_BUCKET, Key="domains/acme.yaml")["Body"].read()
+
+
+def test_ws_sfn_complete_is_internal_only(s3, monkeypatch):
+    mod = _ws_mod(monkeypatch)
+    pushed = []
+    monkeypatch.setattr(mod, "push_to_session", lambda sid, data: pushed.append((sid, data)))
+    client = _ws_ev("mallory", {"session_id": SESSION, "status": "FAILED"})
+    assert mod.on_sfn_complete(client)["statusCode"] == 403 and pushed == []
+    assert mod.on_sfn_complete({"session_id": SESSION, "status": "SUCCEEDED"})["statusCode"] == 200
+    assert pushed and pushed[0][1]["type"] == "RUN_FINISHED"

@@ -239,13 +239,18 @@ def _assign(dom_id: str, req: dict, caller=None) -> dict:
         return denied
     agents = req.get("agents", []) or []
 
-    # Record the link on the domain (dedupe), persist.
-    ecos = dom.get("ecosystems", []) or []
-    if eco_id not in ecos:
-        ecos.append(eco_id)
-    dom["ecosystems"] = ecos
-    s3.put_object(Bucket=BUCKET, Key=f"{PREFIX}{dom_id}.yaml",
-                  Body=yaml.safe_dump(dom, sort_keys=False).encode(), ContentType="application/x-yaml")
+    # Record the link on the domain (dedupe), persist. Domains are shared assets: only the
+    # domain's owner (or an admin) may write to the domain record. Other callers still get the
+    # apply-plan for their own ecosystem, but the domain is left untouched.
+    owner = (dom or {}).get("owner", "")
+    may_write_domain = caller is None or is_admin(caller) or (bool(owner) and caller.get("user_id") == owner)
+    if may_write_domain:
+        ecos = dom.get("ecosystems", []) or []
+        if eco_id not in ecos:
+            ecos.append(eco_id)
+        dom["ecosystems"] = ecos
+        s3.put_object(Bucket=BUCKET, Key=f"{PREFIX}{dom_id}.yaml",
+                      Body=yaml.safe_dump(dom, sort_keys=False).encode(), ContentType="application/x-yaml")
 
     # Compute the apply-plan against the ecosystem (read-only).
     try:

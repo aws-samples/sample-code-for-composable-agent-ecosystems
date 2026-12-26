@@ -59,6 +59,10 @@ locals {
     # (list/view/resume/redrive/rate/guidance). It does NOT grant user-management/edit (those
     # lambdas aren't shipped in the export anyway). Correct posture for a self-serve single-eco deploy.
     DEMO_OPEN_ACCESS = "true"
+    # Single-tenant export: the shared authz helpers (app/lambdas/auth.py) treat any authenticated
+    # user of THIS deployment as allowed to launch and operate runs of its one ecosystem, since the
+    # exported YAML keeps the original platform owner id. Never set this on the multi-tenant stack.
+    TESSERA_SINGLE_TENANT = "true"
   }
   lambda_env = {
     "agent-invoker" = {

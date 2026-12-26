@@ -91,11 +91,14 @@ def can_read_ecosystem(user, acl):
     """Read check for the ecosystem definition: owner, admin, or any platform ecosystem
     (platform ecosystems are shared templates). Ownerless non-platform ecosystems are
     admin-only (fail closed)."""
-    return bool(acl.get("platform")) or can_modify_ecosystem(user, acl)
+    return bool(acl.get("platform")) or single_tenant() or can_modify_ecosystem(user, acl)
 
 
 # Session ids are "<ecosystem-id>-<8 hex>" (websocket launch, runs-api resume, optimizer).
-_SESSION_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
+_SESSION_SUFFIX = re.compile(r"-[0-9a-f]{8}\Z")
+# Eval-harness runs (runs-api _eval_launch): eval-<eco id, truncated to 40>-<UTC ts>-<6 hex>.
+_EVAL_SESSION = re.compile(r"\Aeval-(?P<eco>.+)-\d{8}T\d{6}Z-[0-9a-f]{6}\Z")
+_EVAL_ECO_MAX = 40
 
 
 def ecosystem_id_from_session(session_id):
@@ -104,7 +107,17 @@ def ecosystem_id_from_session(session_id):
     if not sid or "/" in sid or ".." in sid:
         return ""
     m = _SESSION_SUFFIX.search(sid)
-    return sid[: m.start()] if m else ""
+    if m:
+        return sid[: m.start()]
+    ev = _EVAL_SESSION.match(sid)
+    return ev.group("eco") if ev else ""
+
+
+def single_tenant():
+    """True in a single-tenant (exported solo) deployment, where access is already gated by
+    that deployment's own user pool and the ecosystem YAML keeps the original platform owner
+    id, which never matches the solo operator. Set TESSERA_SINGLE_TENANT=true only there."""
+    return os.environ.get("TESSERA_SINGLE_TENANT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _is_missing_key(err):
@@ -152,7 +165,13 @@ def can_access_run(user, s3_client, ecosystems_bucket, runs_bucket, session_id, 
     if not uid or not eco_id:
         return False
     if expected_eco_id is not None and eco_id != expected_eco_id:
-        return False
+        # Eval run names carry the ecosystem id truncated to 40 chars; accept them only when
+        # the full id fits, so two long ids sharing a 40-char prefix cannot be confused.
+        if not (_EVAL_SESSION.match(str(session_id)) and len(expected_eco_id) <= _EVAL_ECO_MAX
+                and eco_id == expected_eco_id):
+            return False
+    if single_tenant():
+        return True
     if runs_bucket and _read_run_owner(s3_client, runs_bucket, session_id) == uid:
         return True
     if not ecosystems_bucket:

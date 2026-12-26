@@ -35,7 +35,7 @@ import hashlib
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import require_auth, is_admin, can_modify_ecosystem, load_ecosystem_acl, can_access_run, write_run_owner, ecosystem_id_from_session
+from auth import require_auth, is_admin, can_modify_ecosystem, load_ecosystem_acl, can_access_run, write_run_owner, ecosystem_id_from_session, single_tenant
 import pricing  # shared model price table / cost estimate (spec-run-tuning §5.1)
 
 import boto3
@@ -173,7 +173,7 @@ def handler(event, context):
                 allowed = can_access_run(user, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, exec_name, expected_eco_id=eco_id)
             else:
                 acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, eco_id) if ECOSYSTEMS_BUCKET else {"exists": False}
-                allowed = acl["exists"] and can_modify_ecosystem(user, acl)
+                allowed = acl["exists"] and (single_tenant() or can_modify_ecosystem(user, acl))
         except Exception as e:
             return _resp(500, {"error": f"authorization check failed: {str(e)[:200]}"})
         if not allowed:

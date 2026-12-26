@@ -323,6 +323,22 @@ def handler(event, context):
 
     session_id = body.get("session_id", "")
 
+    # Scope what the body can point at to THIS run: payload_key is read from S3 and returned
+    # as the task output, and agent_id is part of the gate-file key.
+    if payload_key and (not str(payload_key).startswith(f"runs/{session_id}/") or ".." in str(payload_key)):
+        return _response(400, {"error": "payload_key must be inside this run"})
+    if agent_id and ("/" in str(agent_id) or ".." in str(agent_id)):
+        return _response(400, {"error": "invalid agent_id"})
+    # If the gate record exists, the task token must be the one it was issued with, so a
+    # token from another run cannot be resolved through this run's authorization.
+    if RUNS_BUCKET and agent_id:
+        try:
+            _rec = json.loads(s3.get_object(Bucket=RUNS_BUCKET, Key=f"runs/{session_id}/{agent_id}/gate_decision.json")["Body"].read())
+        except Exception:
+            _rec = {}
+        if isinstance(_rec, dict) and _rec.get("task_token") and _rec["task_token"] != task_token:
+            return _response(403, {"error": "task_token does not match this gate"})
+
     # Operator corrective guidance entered at the gate. Persist it to a
     # run-global, accumulating file so the agent-invoker injects it into every
     # subsequent agent invocation (the looped layer on retry, downstream agents
