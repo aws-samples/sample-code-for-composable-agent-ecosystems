@@ -22,7 +22,7 @@ from pathlib import Path
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import require_auth, is_admin
+from auth import require_auth, can_modify_ecosystem
 
 from tessera_platform.export import bom as _bom
 from tessera_platform.export import generate as _gen
@@ -98,8 +98,10 @@ def handler(event, context):
     # mutate the ecosystem. Set EXPORT_REQUIRE_OWNER=true to restrict exporting to the
     # ecosystem's owner or an admin (the earlier behavior) if we tighten this later.
     if os.environ.get("EXPORT_REQUIRE_OWNER", "").strip().lower() in ("1", "true", "yes", "on"):
-        owner = config.get("owner", "")
-        if owner and owner != user["user_id"] and not is_admin(user):
+        # Fail closed: an ownerless ecosystem is admin-only (the old check let anyone through).
+        acl = {"exists": True, "owner": str(config.get("owner") or ""),
+               "platform": bool(config.get("platform") or (config.get("ecosystem") or {}).get("platform"))}
+        if not (acl["platform"] or can_modify_ecosystem(user, acl)):
             return _resp({"error": "Only the owner or an admin can export this ecosystem"}, 403)
 
     region = DEFAULT_REGION

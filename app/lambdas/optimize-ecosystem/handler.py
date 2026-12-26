@@ -26,11 +26,15 @@ Response:
 import json
 import os
 import re
+import sys
 import uuid
 from typing import Any, Dict, List
 
 import boto3
 import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl, write_run_owner
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 ECOSYSTEMS_BUCKET = os.environ["ECOSYSTEMS_BUCKET"]
@@ -247,6 +251,11 @@ def _response(status: int, body: Dict[str, Any]) -> Dict[str, Any]:
 
 def handler(event, context):
     try:
+        user = require_auth(event)
+    except PermissionError:
+        return _response(401, {"error": "Unauthorized"})
+
+    try:
         body = json.loads(event.get("body") or "{}")
     except json.JSONDecodeError:
         return _response(400, {"error": "Invalid JSON body"})
@@ -254,6 +263,17 @@ def handler(event, context):
     target_eco_id = (body.get("target_ecosystem_id") or "").strip()
     if not target_eco_id:
         return _response(400, {"error": "target_ecosystem_id is required"})
+
+    # Only the target ecosystem's owner or an admin may bundle its YAML and run history
+    # into an optimizer run. Ownerless ecosystems are admin-only (fail closed).
+    try:
+        acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, target_eco_id)
+    except Exception as e:
+        return _response(500, {"error": f"Failed to check ecosystem access: {str(e)[:200]}"})
+    if not acl["exists"]:
+        return _response(404, {"error": f"Ecosystem not found: {target_eco_id}"})
+    if not can_modify_ecosystem(user, acl):
+        return _response(403, {"error": "Only the owner or an admin can optimize this ecosystem"})
 
     try:
         max_runs = int(body.get("max_runs") or 5)
@@ -333,6 +353,9 @@ def handler(event, context):
         })
     except Exception as e:
         return _response(500, {"error": f"Failed to start optimizer: {e}"})
+
+    # Record the launcher so they (not only admins) can open this run's artifacts.
+    write_run_owner(s3, RUNS_BUCKET, session_id, user.get("user_id"))
 
     return _response(200, {
         "session_id": session_id,

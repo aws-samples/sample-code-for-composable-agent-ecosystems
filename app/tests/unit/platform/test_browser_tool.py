@@ -260,6 +260,9 @@ def test_browser_login_folded_into_gate_decision():
     # key helper matches the agent-invoker's record path
     assert m._bl_key("stage-abc12345", "webapp_explorer") == "runs/stage-abc12345/webapp_explorer/browser_login.json"
     # browser_login dispatch requires session_id/agent_id
-    resp = m.handler({"body": json.dumps({"action": "browser_login_open"})}, None)
+    admin = {"requestContext": {"authorizer": {"claims": {"sub": "root", "cognito:groups": "admin"}}},
+             "pathParameters": {"sessionId": "stage-abc12345"},
+             "body": json.dumps({"action": "browser_login_open"})}
+    resp = m.handler(admin, None)
     assert resp["statusCode"] == 400
 

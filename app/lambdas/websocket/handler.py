@@ -5,8 +5,12 @@ Services: Amazon DynamoDB, AWS Step Functions, Amazon S3, Amazon Bedrock."""
 import os
 import json
 import time
+import sys
 import uuid
 import boto3
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import write_run_owner, can_access_run, can_modify_ecosystem, load_ecosystem_acl
 
 # Non-sensitive resource configuration (no secrets in env vars)
 CONNECTIONS_TABLE = os.environ["CONNECTIONS_TABLE"]
@@ -22,6 +26,7 @@ s3 = boto3.client("s3", region_name=REGION)
 # spec-quality-feedback-loop §5: persistent per-ecosystem guidance store lives in
 # the runs bucket at guidance/<eco>.json; injected into input_context at launch.
 RUNS_BUCKET = os.environ.get("TESSERA_RUNS_BUCKET", "")
+ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 
 
 def _read_standing_guidance(ecosystem_id):
@@ -161,6 +166,32 @@ def handler(event, context):
         return {"statusCode": 500, "body": str(e)}
 
 
+def _conn_user(event):
+    """Identity of the connection, from the $connect authorizer context (API Gateway carries
+    it on every later message). The ws-authorizer verified the Cognito token there."""
+    ctx = (event.get("requestContext") or {}).get("authorizer") or {}
+    groups = ctx.get("groups") or ""
+    if isinstance(groups, str):
+        groups = [g.strip() for g in groups.split(",") if g.strip()]
+    return {"user_id": ctx.get("sub") or "", "groups": list(groups)}
+
+
+def _user_from_claims(claims):
+    groups = claims.get("cognito:groups", "")
+    if isinstance(groups, str):
+        groups = [g.strip() for g in groups.split(",") if g.strip()]
+    return {"user_id": claims.get("sub", ""), "groups": list(groups or [])}
+
+
+def _run_access(user, session_id):
+    """(allowed, error_status). Admin, the run's launcher or its ecosystem's owner."""
+    try:
+        return can_access_run(user, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, session_id), None
+    except Exception as e:  # noqa: BLE001 — fail closed
+        print(f"[authz] run access check failed for {session_id}: {type(e).__name__}: {e}")
+        return False, 500
+
+
 def on_connect(connection_id):
     connections_table.put_item(Item={"connectionId": connection_id, "sessionIds": set(["__empty__"])})
     return {"statusCode": 200}
@@ -191,6 +222,17 @@ def on_register(connection_id, event):
     session_id = body.get("sessionId", "")
     if not client_id:
         return {"statusCode": 400}
+    if session_id:
+        # Subscribing to a session streams its events (including gate task tokens) to this
+        # connection, so the caller must be allowed to access that run.
+        user = _conn_user(event)
+        if not user["user_id"]:
+            return {"statusCode": 401, "body": "unauthenticated connection"}
+        ok, err = _run_access(user, session_id)
+        if err:
+            return {"statusCode": err, "body": "authorization check failed"}
+        if not ok:
+            return {"statusCode": 403, "body": "session not accessible"}
     update_expr = "SET clientId = :cid"
     expr_values = {":cid": client_id}
     if session_id:
@@ -271,6 +313,21 @@ def on_launch(connection_id, event):
     if not claims or not claims.get("sub"):
         return {"statusCode": 401, "body": "Invalid or missing token"}
     user_id = claims["sub"]
+
+    # The caller must be allowed to run this ecosystem: an admin, its owner, or anyone for a
+    # platform ecosystem. Other users' private ecosystems and ownerless ones are refused.
+    try:
+        acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, ecosystem_id)
+    except Exception as e:  # noqa: BLE001 — fail closed
+        print(f"[authz] ecosystem lookup failed for {ecosystem_id}: {type(e).__name__}: {e}")
+        return {"statusCode": 500, "body": "authorization check failed"}
+    if not acl["exists"]:
+        return {"statusCode": 404, "body": "Ecosystem not found"}
+    if not (acl["platform"] or can_modify_ecosystem(_user_from_claims(claims), acl)):
+        return {"statusCode": 403, "body": "Not allowed to run this ecosystem"}
+
+    # Record the launcher so run-artifact / gate-decision / runs-api can authorize them.
+    write_run_owner(s3, RUNS_BUCKET, session_id, user_id)
 
     # Store session mapping — ADD to the set (multi-tab support)
     # Also record userId for this session
@@ -400,13 +457,23 @@ def on_quorum(connection_id, event):
     quorum_fn = os.environ.get("QUORUM_RUN_FUNCTION", "")
     if not quorum_fn:
         return {"statusCode": 409, "body": "quorum runtime not configured"}
-    # Authz: the session must belong to THIS connection (prevents driving another's session).
+    # Authz: the caller must be able to access the run AND the session must belong to THIS
+    # connection (registering a session is itself gated on run access). Fails closed.
+    user = _conn_user(event)
+    if not user["user_id"]:
+        return {"statusCode": 401, "body": "unauthenticated connection"}
+    ok, err = _run_access(user, session_id)
+    if err:
+        return {"statusCode": err, "body": "authorization check failed"}
+    if not ok:
+        return {"statusCode": 403, "body": "session not accessible"}
     try:
         item = connections_table.get_item(Key={"connectionId": connection_id}).get("Item", {}) or {}
         if session_id not in (item.get("sessionIds") or set()):
             return {"statusCode": 403, "body": "session not owned by this connection"}
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        print(f"[quorum] connection lookup failed: {type(e).__name__}: {e}")
+        return {"statusCode": 500, "body": "authorization check failed"}
     payload = {"command": command, "session_id": session_id}
     # Stamp the human's message with the RECEIPT time now — before it can queue behind an in-flight
     # panelist turn — so the transcript preserves where they actually spoke.
@@ -462,6 +529,11 @@ def on_chat(connection_id, event):
         push_event(connection_id, event, {"type": "ASK_ERROR", "session_id": session_id, "error": "Unauthorized"})
         return {"statusCode": 401, "body": "Invalid or missing token"}
     user_id = claims["sub"]
+
+    ok, err = _run_access(_user_from_claims(claims), session_id)
+    if not ok:
+        push_event(connection_id, event, {"type": "ASK_ERROR", "session_id": session_id, "error": "Access denied"})
+        return {"statusCode": err or 403, "body": "session not accessible"}
 
     chat_fn = os.environ.get("CHAT_FUNCTION", "")
     if not chat_fn:

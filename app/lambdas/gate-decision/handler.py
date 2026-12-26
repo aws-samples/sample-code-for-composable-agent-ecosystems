@@ -16,10 +16,15 @@ Request body:
 """
 import json
 import os
+import sys
 import boto3
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_access_run
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 RUNS_BUCKET = os.environ.get("TESSERA_RUNS_BUCKET", "")
+ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 # AWS Step Functions client
 sfn = boto3.client("stepfunctions", region_name=REGION)
 # Amazon S3 client
@@ -272,6 +277,28 @@ def handler(event, context):
         body = json.loads(event.get("body") or "{}")
     except json.JSONDecodeError:
         return _response(400, {"error": "Invalid JSON"})
+    if not isinstance(body, dict):
+        return _response(400, {"error": "Invalid JSON"})
+
+    # AuthZ: the route's {sessionId} is authoritative. The caller must be an admin, the
+    # user who launched the run, or the owner of the run's ecosystem. A body session_id
+    # that disagrees with the path is rejected so it cannot be used to dodge the check.
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return _response(401, {"error": "Unauthorized"})
+    path_session = ((event.get("pathParameters") or {}).get("sessionId") or "").strip()
+    if not path_session:
+        return _response(400, {"error": "sessionId is required in the path"})
+    if body.get("session_id") and body["session_id"] != path_session:
+        return _response(400, {"error": "session_id does not match the path"})
+    body["session_id"] = path_session
+    try:
+        allowed = can_access_run(user, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, path_session)
+    except Exception as e:
+        return _response(500, {"error": f"authorization check failed: {str(e)[:200]}"})
+    if not allowed:
+        return _response(403, {"error": "Access denied"})
 
     # Multi-turn discussion about the gate (no token resolution).
     if body.get("action") == "chat":

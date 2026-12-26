@@ -35,7 +35,7 @@ import hashlib
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import require_auth, is_admin
+from auth import require_auth, is_admin, can_modify_ecosystem, load_ecosystem_acl, can_access_run, write_run_owner, ecosystem_id_from_session
 import pricing  # shared model price table / cost estimate (spec-run-tuning §5.1)
 
 import boto3
@@ -161,10 +161,22 @@ def handler(event, context):
     if not eco_id:
         return _resp(400, {"error": "missing ecosystem id in path"})
 
-    # Ownership check: user must be owner or admin
+    # Ownership check. Fails closed: an unknown, ownerless or platform ecosystem is
+    # admin-only, and an S3 error denies (500) instead of allowing.
+    #  - Run routes ({execName}): admin, the run's launcher, or the ecosystem owner, and the
+    #    run must belong to the {id} ecosystem (session id = "<eco>-<8hex>"), so a caller
+    #    cannot reach another ecosystem's run through an ecosystem they own.
+    #  - Ecosystem routes (list runs, _eval, recommendation): admin or ecosystem owner.
     if not is_admin(user):
-        owner = _get_ecosystem_owner(eco_id)
-        if owner and owner != user["user_id"]:
+        try:
+            if exec_name and exec_name != "_eval":
+                allowed = can_access_run(user, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, exec_name, expected_eco_id=eco_id)
+            else:
+                acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, eco_id) if ECOSYSTEMS_BUCKET else {"exists": False}
+                allowed = acl["exists"] and can_modify_ecosystem(user, acl)
+        except Exception as e:
+            return _resp(500, {"error": f"authorization check failed: {str(e)[:200]}"})
+        if not allowed:
             return _resp(403, {"error": "Access denied"})
 
     try:
@@ -442,7 +454,9 @@ def _list_quorum_runs_from_s3(eco_id: str) -> dict:
     runs = []
     for folder in folders:
         exec_name = folder[len("runs/"):].rstrip("/")
-        if not exec_name:
+        # The "runs/<eco>-" prefix also matches other ecosystems that extend this id
+        # (eco "a" vs "a-b"); keep only sessions of exactly this ecosystem.
+        if not exec_name or ecosystem_id_from_session(exec_name) != eco_id:
             continue
         start = _s3_obj_time(f"{folder}_run_config.json") or _s3_obj_time(f"{folder}_attachments.json")
         verdict_t = _s3_obj_time(f"{folder}_verdict.json")
@@ -1637,6 +1651,7 @@ def _resume(eco_id: str, exec_name: str, body: dict, user: dict) -> dict:
     except Exception as e:
         return _resp(500, {"error": f"resume start failed: {str(e)[:300]}"})
 
+    write_run_owner(s3, RUNS_BUCKET, new_session, user.get("user_id") if isinstance(user, dict) else "")
     return _resp(200, {
         "status": "resume started",
         "session_id": new_session,

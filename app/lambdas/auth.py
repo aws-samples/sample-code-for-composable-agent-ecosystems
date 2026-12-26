@@ -5,6 +5,7 @@ By the time the Lambda runs, the token is guaranteed valid. We just read the cla
 """
 import json
 import os
+import re
 
 
 def get_user_from_event(event):
@@ -84,6 +85,80 @@ def can_modify_ecosystem(user, acl):
         return False
     owner = acl.get("owner", "")
     return bool(owner) and owner == user.get("user_id")
+
+
+def can_read_ecosystem(user, acl):
+    """Read check for the ecosystem definition: owner, admin, or any platform ecosystem
+    (platform ecosystems are shared templates). Ownerless non-platform ecosystems are
+    admin-only (fail closed)."""
+    return bool(acl.get("platform")) or can_modify_ecosystem(user, acl)
+
+
+# Session ids are "<ecosystem-id>-<8 hex>" (websocket launch, runs-api resume, optimizer).
+_SESSION_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
+
+
+def ecosystem_id_from_session(session_id):
+    """Ecosystem id encoded in a session id, or "" when the id does not have that shape."""
+    sid = str(session_id or "")
+    if not sid or "/" in sid or ".." in sid:
+        return ""
+    m = _SESSION_SUFFIX.search(sid)
+    return sid[: m.start()] if m else ""
+
+
+def _is_missing_key(err):
+    code = str((getattr(err, "response", None) or {}).get("Error", {}).get("Code", ""))
+    return code in ("NoSuchKey", "404", "NotFound")
+
+
+def write_run_owner(s3_client, runs_bucket, session_id, user_id):
+    """Record who launched a run (runs/<session>/_owner.json). Best effort: a failure is
+    logged and never blocks the launch (the ecosystem owner and admins keep access)."""
+    if not (runs_bucket and session_id and user_id):
+        return
+    try:
+        s3_client.put_object(
+            Bucket=runs_bucket, Key=f"runs/{session_id}/_owner.json",
+            Body=json.dumps({"user_id": user_id}).encode("utf-8"), ContentType="application/json",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[auth] failed to record run owner for {session_id}: {type(e).__name__}: {e}")
+
+
+def _read_run_owner(s3_client, runs_bucket, session_id):
+    try:
+        obj = s3_client.get_object(Bucket=runs_bucket, Key=f"runs/{session_id}/_owner.json")
+    except Exception as e:  # noqa: BLE001
+        if _is_missing_key(e) or e.__class__.__name__ == "NoSuchKey":
+            return ""
+        raise
+    try:
+        return str((json.loads(obj["Body"].read()) or {}).get("user_id") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def can_access_run(user, s3_client, ecosystems_bucket, runs_bucket, session_id, expected_eco_id=None):
+    """True when the caller may read or act on a run: an admin, the user who launched it
+    (runs/<session>/_owner.json), or the owner of the run's ecosystem. Fails closed: an
+    unparseable session id, a missing ecosystem, or an ownerless/platform ecosystem with
+    no matching launcher denies a non-admin. S3 errors other than a missing key propagate
+    so callers return 500 rather than allow."""
+    if is_admin(user):
+        return True
+    uid = user.get("user_id") or ""
+    eco_id = ecosystem_id_from_session(session_id)
+    if not uid or not eco_id:
+        return False
+    if expected_eco_id is not None and eco_id != expected_eco_id:
+        return False
+    if runs_bucket and _read_run_owner(s3_client, runs_bucket, session_id) == uid:
+        return True
+    if not ecosystems_bucket:
+        return False
+    acl = load_ecosystem_acl(s3_client, ecosystems_bucket, eco_id)
+    return acl["exists"] and can_modify_ecosystem(user, acl)
 
 
 def auth_error_response(status=401, message="Unauthorized"):

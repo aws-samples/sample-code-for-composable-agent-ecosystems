@@ -21,13 +21,18 @@ segments and no leading "/" — strictly relative within the run's prefix.
 import json
 import os
 import re
+import sys
 from typing import Dict
 
 import boto3
 from botocore.config import Config
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_access_run
+
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 RUNS_BUCKET = os.environ["TESSERA_RUNS_BUCKET"]
+ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 PRESIGN_EXPIRY_S = int(os.environ.get("PRESIGN_EXPIRY_S", "3600"))   # 1 hour
 INLINE_MAX_BYTES = int(os.environ.get("INLINE_MAX_BYTES", "1048576"))  # 1 MB
 
@@ -318,6 +323,22 @@ def handler(event, context):
     path_params = event.get("pathParameters") or {}
     session_id = (path_params.get("sessionId") or "").strip()
     raw_path = event.get("path") or event.get("rawPath") or ""
+
+    # AuthZ: the caller must be an admin, the user who launched the run, or the owner of
+    # the run's ecosystem. Applies to artifact reads, bundle download and beautify saves.
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return _response(401, {"error": "Unauthorized"})
+    err = _validate_session_id(session_id)
+    if err:
+        return _response(400, {"error": err})
+    try:
+        allowed = can_access_run(user, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, session_id)
+    except Exception as e:
+        return _response(500, {"error": f"authorization check failed: {str(e)[:200]}"})
+    if not allowed:
+        return _response(403, {"error": "Access denied"})
 
     # Beautify Phase 2: POST /api/runs/{sessionId}/artifacts/{artifactKey+} saves an
     # edited/beautified version of a deliverable — versioned, never overwriting the

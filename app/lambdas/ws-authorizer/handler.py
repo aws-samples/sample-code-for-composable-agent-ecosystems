@@ -68,5 +68,9 @@ def handler(event, context):
     }
     if effect == "Allow":
         # Pass identity to $connect/downstream via the request context authorizer object.
-        policy["context"] = {"sub": principal_id}
+        groups = (claims or {}).get("cognito:groups", "")
+        if isinstance(groups, (list, tuple)):
+            groups = ",".join(str(g) for g in groups)
+        # API Gateway authorizer context values must be strings.
+        policy["context"] = {"sub": principal_id, "groups": str(groups or "")}
     return policy

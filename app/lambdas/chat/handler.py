@@ -28,11 +28,15 @@ had this, so chat in production was silently 404-ing.
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime
 
 import boto3
 import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_access_run
 from botocore.config import Config as _BotoConfig
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
@@ -254,6 +258,19 @@ def handler(event, context):
     session_id = path_params.get("sessionId") or path_params.get("execName") or ""
     if not session_id:
         return _resp(400, {"error": "missing sessionId in path"})
+
+    # AuthZ (REST path): admin, the run's launcher, or its ecosystem's owner. The async WS
+    # path above is authorized by the websocket Lambda before it invokes this one.
+    try:
+        caller = require_auth(event)
+    except PermissionError:
+        return _resp(401, {"error": "Unauthorized"})
+    try:
+        allowed = can_access_run(caller, s3, ECOSYSTEMS_BUCKET, RUNS_BUCKET, session_id)
+    except Exception as e:
+        return _resp(500, {"error": f"authorization check failed: {str(e)[:200]}"})
+    if not allowed:
+        return _resp(403, {"error": "Access denied"})
 
     try:
         body = json.loads(event.get("body") or "{}")

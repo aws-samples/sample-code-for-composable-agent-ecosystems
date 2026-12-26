@@ -17,7 +17,7 @@ import time
 import uuid
 import boto3
 import yaml
-from auth import get_user_from_event, is_admin
+from auth import get_user_from_event, is_admin, require_auth, is_direct_invoke, can_modify_ecosystem, load_ecosystem_acl
 
 BUCKET = os.environ["ECOSYSTEMS_BUCKET"]
 PREFIX = "domains/"
@@ -59,7 +59,8 @@ def _save(req: dict, caller: dict) -> dict:
     # edit the taxonomy directly. Others must propose a change (see _propose).
     if existing:
         owner = existing.get("owner", "")
-        if owner and caller.get("user_id") != owner and not is_admin(caller):
+        # Ownerless (legacy/seeded) domains are admin-only, not open to the first caller.
+        if (not owner or caller.get("user_id") != owner) and not is_admin(caller):
             return {"statusCode": 403, "headers": _cors(), "body": json.dumps({
                 "error": "not the domain owner — submit a proposal instead",
                 "owner_email": existing.get("owner_email", ""), "can_propose": True})}
@@ -118,7 +119,7 @@ def _ratify(dom_id: str, req: dict, caller: dict) -> dict:
     if not dom:
         return {"statusCode": 404, "headers": _cors(), "body": json.dumps({"error": "domain not found"})}
     owner = dom.get("owner", "")
-    if owner and caller.get("user_id") != owner and not is_admin(caller):
+    if (not owner or caller.get("user_id") != owner) and not is_admin(caller):
         return {"statusCode": 403, "headers": _cors(), "body": json.dumps({
             "error": "only the domain owner may ratify", "owner_email": dom.get("owner_email", "")})}
     change_id = req.get("change_id"); decision = req.get("decision")
@@ -205,7 +206,24 @@ def _declared_catalogs(eco: dict) -> list:
     return out
 
 
-def _assign(dom_id: str, req: dict) -> dict:
+def _eco_denied(caller, eco_id):
+    """403/404/500 response when the caller may not modify the target ecosystem, else None.
+    caller=None is a trusted internal (direct Lambda) invoke. Ownerless and platform
+    ecosystems are admin-only (fail closed)."""
+    if caller is None:
+        return None
+    try:
+        acl = load_ecosystem_acl(s3, BUCKET, eco_id)
+    except Exception as e:
+        return {"statusCode": 500, "headers": _cors(), "body": json.dumps({"error": f"ecosystem access check failed: {str(e)[:200]}"})}
+    if not acl["exists"]:
+        return {"statusCode": 404, "headers": _cors(), "body": json.dumps({"error": "ecosystem not found"})}
+    if not can_modify_ecosystem(caller, acl):
+        return {"statusCode": 403, "headers": _cors(), "body": json.dumps({"error": "only the ecosystem owner or an admin can do this"})}
+    return None
+
+
+def _assign(dom_id: str, req: dict, caller=None) -> dict:
     """Link an ecosystem to a domain (recorded on the domain asset — non-destructive)
     and compute the apply-plan (what the ecosystem rewrite WOULD change). Does not
     mutate the ecosystem YAML; the destructive rewire + recompile is the gated apply."""
@@ -216,6 +234,9 @@ def _assign(dom_id: str, req: dict) -> dict:
     eco_id = req.get("ecosystem_id")
     if not eco_id:
         return {"statusCode": 400, "headers": _cors(), "body": json.dumps({"error": "ecosystem_id required"})}
+    denied = _eco_denied(caller, eco_id)
+    if denied:
+        return denied
     agents = req.get("agents", []) or []
 
     # Record the link on the domain (dedupe), persist.
@@ -276,15 +297,17 @@ def _matches(t: str, seg: str) -> bool:
     return False
 
 
-def _apply(dom_id: str, req: dict) -> dict:
+def _apply(dom_id: str, req: dict, caller=None) -> dict:
     """Wire an ecosystem to a domain FOR REAL: add domains[], add the domain's catalog
     namespaces (normalized, no dupes) to memory.shared_namespaces with the right
     writers, remove conclusion-leak writers, preserve comments (ruamel), back up the
     original, and recompile the state machine."""
-    from ruamel.yaml import YAML
     eco_id = req.get("ecosystem_id")
     if not eco_id:
         return {"statusCode": 400, "headers": _cors(), "body": json.dumps({"error": "ecosystem_id required"})}
+    denied = _eco_denied(caller, eco_id)
+    if denied:
+        return denied
     agents = req.get("agents", []) or []
     try:
         dom = yaml.safe_load(s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}{dom_id}.yaml")["Body"].read())
@@ -295,6 +318,7 @@ def _apply(dom_id: str, req: dict) -> dict:
     except s3.exceptions.NoSuchKey:
         return {"statusCode": 404, "headers": _cors(), "body": json.dumps({"error": "ecosystem not found"})}
 
+    from ruamel.yaml import YAML  # after authz so a denied caller never reaches parsing
     ry = YAML(); ry.preserve_quotes = True; ry.width = 4096
     eco = ry.load(raw.decode())
 
@@ -362,10 +386,18 @@ def _apply(dom_id: str, req: dict) -> dict:
     recompiled, warnings, recompile_error = False, [], None
     if SAVE_FN:
         try:
-            inv = _lambda.invoke(FunctionName=SAVE_FN, Payload=json.dumps({
+            deploy_event = {
                 "httpMethod": "POST", "resource": "/api/ecosystems/{id}/deploy",
                 "path": f"/api/ecosystems/{eco_id}/deploy", "pathParameters": {"id": eco_id},
-            }).encode())
+            }
+            if caller is not None:
+                # Carry the caller's identity so save-ecosystem re-checks owner-or-admin
+                # (_authorize_deploy) instead of treating this as an unauthenticated internal call.
+                deploy_event["requestContext"] = {"authorizer": {"claims": {
+                    "sub": caller.get("user_id", ""), "email": caller.get("email", ""),
+                    "cognito:groups": ",".join(caller.get("groups", [])),
+                }}}
+            inv = _lambda.invoke(FunctionName=SAVE_FN, Payload=json.dumps(deploy_event).encode())
             body = json.loads(json.loads(inv["Payload"].read() or b"{}").get("body", "{}") or "{}")
             recompiled = bool(body.get("deployed")); warnings = body.get("warnings", []) or []
             recompile_error = body.get("error")
@@ -380,12 +412,22 @@ def _apply(dom_id: str, req: dict) -> dict:
     })}
 
 
-def _save_ingest(dom_id: str, req: dict) -> dict:
+def _save_ingest(dom_id: str, req: dict, caller=None) -> dict:
     """Persist the wizard-authored DECLARATIVE ingest (spec-declarative-ingest.md §6):
       domains/<id>/catalog.yaml   — the `ingest:` block (sources + refresh + synthesis)
       domains/schemas/<id>.records.json — the records schema (optional)
     The generic ingest Lambda loads these to run ingestion — zero per-domain code/CDK."""
     dom_id = _slug(dom_id)
+    if caller is not None:
+        # Writes the domain's ingest config and records schema: owner-or-admin only. The
+        # domain must exist; an ownerless domain is admin-only (fail closed).
+        dom = _load(dom_id)
+        if dom is None:
+            return {"statusCode": 404, "headers": _cors(), "body": json.dumps({"error": "domain not found"})}
+        owner = (dom or {}).get("owner", "")
+        if not is_admin(caller) and (not owner or caller.get("user_id") != owner):
+            return {"statusCode": 403, "headers": _cors(), "body": json.dumps({
+                "error": "not the domain owner", "owner_email": (dom or {}).get("owner_email", "")})}
     ingest = req.get("ingest") or {}
     if not ingest.get("sources"):
         return {"statusCode": 400, "headers": _cors(), "body": json.dumps({"error": "ingest.sources required"})}
@@ -410,13 +452,21 @@ def handler(event, context):
     try:
         body = event.get("body")
         req = json.loads(body) if isinstance(body, str) else (body or {})
+        trusted = is_direct_invoke(event)  # internal Lambda-to-Lambda call (IAM-authenticated)
+        if method == "POST" and not trusted:
+            try:
+                require_auth(event)
+            except PermissionError:
+                return {"statusCode": 401, "headers": _cors(), "body": json.dumps({"error": "Unauthorized"})}
         caller = get_user_from_event(event)
+        # Subject for ownership checks on the mutating routes; None = trusted internal caller.
+        actor = None if trusted else caller
         if method == "POST" and path.endswith("/assign") and params.get("id"):
-            return _assign(params["id"], req)
+            return _assign(params["id"], req, actor)
         if method == "POST" and path.endswith("/ingest") and params.get("id"):
-            return _save_ingest(params["id"], req)
+            return _save_ingest(params["id"], req, actor)
         if method == "POST" and path.endswith("/apply") and params.get("id"):
-            return _apply(params["id"], req)
+            return _apply(params["id"], req, actor)
         if method == "POST" and path.endswith("/propose") and params.get("id"):
             return _propose(params["id"], req, caller)
         if method == "POST" and path.endswith("/ratify") and params.get("id"):

@@ -205,7 +205,7 @@ resource "aws_iam_role_policy" "chat" {
   })
 }
 
-# optimize-ecosystem: ecosystems+runs read + SFN list/describe/start
+# optimize-ecosystem: ecosystems+runs read + SFN list/describe/start + runs PutObject (records the launcher in runs/<session>/_owner.json)
 resource "aws_iam_role_policy" "optimize_ecosystem" {
   count = contains(local.platform_lambda_dirs, "optimize-ecosystem") ? 1 : 0
   name  = "grants"
@@ -215,6 +215,7 @@ resource "aws_iam_role_policy" "optimize_ecosystem" {
     Statement = [
       { Effect = "Allow", Action = ["s3:GetObject", "s3:ListBucket"], Resource = [var.ecosystems_bucket_arn, "${var.ecosystems_bucket_arn}/*", var.runs_bucket_arn, "${var.runs_bucket_arn}/*"] },
       { Effect = "Allow", Action = ["states:ListExecutions", "states:DescribeExecution", "states:StartExecution"], Resource = local.sfn_resources },
+      { Effect = "Allow", Action = ["s3:PutObject"], Resource = ["${var.runs_bucket_arn}/runs/*/_owner.json"] },
     ]
   })
 }
@@ -233,12 +234,19 @@ resource "aws_iam_role_policy" "apply_eco_patch" {
   })
 }
 
-# run-artifact: runs rw
+# run-artifact: runs rw + ecosystems read (authorizes the caller as run launcher / ecosystem owner / admin)
 resource "aws_iam_role_policy" "run_artifact" {
-  count  = contains(local.platform_lambda_dirs, "run-artifact") ? 1 : 0
-  name   = "grants"
-  role   = aws_iam_role.lambda["run-artifact"].id
-  policy = data.aws_iam_policy_document.runs_rw.json
+  count = contains(local.platform_lambda_dirs, "run-artifact") ? 1 : 0
+  name  = "grants"
+  role  = aws_iam_role.lambda["run-artifact"].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"], Resource = [var.runs_bucket_arn, "${var.runs_bucket_arn}/*"] },
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.ecosystems_bucket_arn}/ecosystems/*"] },
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.ecosystems_bucket_arn] },
+    ]
+  })
 }
 
 # presign-upload: put to both buckets
@@ -296,6 +304,9 @@ resource "aws_iam_role_policy" "gate_decision" {
     Version = "2012-10-17"
     Statement = [
       { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"], Resource = [var.runs_bucket_arn, "${var.runs_bucket_arn}/*"] },
+      # Read ecosystem YAML to authorize the caller as run launcher / ecosystem owner / admin.
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.ecosystems_bucket_arn}/ecosystems/*"] },
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.ecosystems_bucket_arn] },
       { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query"], Resource = var.attention_table_arn },
       { Effect = "Allow", Action = ["states:SendTaskSuccess", "states:SendTaskFailure", "states:SendTaskHeartbeat"], Resource = "arn:${var.partition}:states:${var.region}:${var.account_id}:stateMachine:${var.name_prefix}-*" },
       { Effect = "Allow", Action = ["bedrock:InvokeModel"], Resource = local.bedrock_claude_resources },
@@ -338,6 +349,9 @@ resource "aws_iam_role_policy" "websocket" {
       { Effect = "Allow", Action = ["bedrock-agentcore:InvokeAgentRuntime"], Resource = local.agent_runtime_resources },
       { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query", "dynamodb:Scan"], Resource = var.connections_table_arn },
       { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"], Resource = [var.runs_bucket_arn, "${var.runs_bucket_arn}/*"] },
+      # Read ecosystem YAML to authorize launch / register / chat / quorum (owner, launcher, admin).
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.ecosystems_bucket_arn}/ecosystems/*"] },
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.ecosystems_bucket_arn] },
       # Async run "Ask": the WS `chat` route Event-invokes the chat Lambda (CHAT_FUNCTION).
       { Effect = "Allow", Action = ["lambda:InvokeFunction"], Resource = "arn:${var.partition}:lambda:${var.region}:${var.account_id}:function:${var.name_prefix}-chat" },
       ], var.enable_quorum ? [

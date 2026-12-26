@@ -10,7 +10,10 @@ nodes — once from this list and once from dag-map's own mirror — and the bui
 editor showed the platform agents as if they were user-editable agents. The
 display layer is now the single source of platform-agent rendering.
 """
-import os, json, boto3, yaml
+import os, sys, json, boto3, yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import require_auth, can_read_ecosystem, load_ecosystem_acl
 
 BUCKET = os.environ["ECOSYSTEMS_BUCKET"]
 RUNS_BUCKET = os.environ.get("TESSERA_RUNS_BUCKET", "")
@@ -73,6 +76,21 @@ def _latest_golden_set(eco_id):
 def handler(event, context):
     eco_id = event["pathParameters"]["id"]
     headers = {"Access-Control-Allow-Origin": os.environ.get("CORS_ORIGIN", "*")}
+
+    # Owner-or-admin (or platform ecosystem) only. Covers the YAML and the scorecard /
+    # golden-set artifacts below. Ownerless non-platform ecosystems are admin-only.
+    try:
+        user = require_auth(event)
+    except PermissionError:
+        return {"statusCode": 401, "headers": headers, "body": json.dumps({"error": "Unauthorized"})}
+    try:
+        acl = load_ecosystem_acl(s3, BUCKET, eco_id)
+    except Exception as e:
+        return {"statusCode": 500, "headers": headers, "body": json.dumps({"error": str(e)[:300]})}
+    if not acl["exists"]:
+        return {"statusCode": 404, "headers": headers, "body": json.dumps({"error": "Not found"})}
+    if not can_read_ecosystem(user, acl):
+        return {"statusCode": 403, "headers": headers, "body": json.dumps({"error": "Access denied"})}
 
     # Evaluation scorecard artifact on the same route (no extra API GW resource):
     # GET /api/ecosystems/{id}?artifact=scorecard
