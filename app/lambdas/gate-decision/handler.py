@@ -329,15 +329,29 @@ def handler(event, context):
         return _response(400, {"error": "payload_key must be inside this run"})
     if agent_id and ("/" in str(agent_id) or ".." in str(agent_id)):
         return _response(400, {"error": "invalid agent_id"})
-    # If the gate record exists, the task token must be the one it was issued with, so a
-    # token from another run cannot be resolved through this run's authorization.
-    if RUNS_BUCKET and agent_id:
+    # The task token must be the one this gate was issued with. The gate record
+    # (runs/<session>/<agent>/gate_decision.json, written by agent-invoker with sanitized ids) holds
+    # it, so a token from another run cannot be resolved through this run's authorization.
+    # No record = the gate is already resolved (the record is deleted on resolution): nothing to
+    # do, and the token is never sent to Step Functions. S3 errors fail closed.
+    if not (RUNS_BUCKET and agent_id):
+        return _response(400, {"error": "agent_id is required"})
+    safe = lambda v, n=128: __import__("re").sub(r"[^A-Za-z0-9_-]", "-", v or "")[:n]  # noqa: E731
+    rec = None
+    for key in dict.fromkeys([f"runs/{session_id}/{agent_id}/gate_decision.json",
+                              f"runs/{safe(session_id)}/{safe(agent_id, 64)}/gate_decision.json"]):
         try:
-            _rec = json.loads(s3.get_object(Bucket=RUNS_BUCKET, Key=f"runs/{session_id}/{agent_id}/gate_decision.json")["Body"].read())
-        except Exception:
-            _rec = {}
-        if isinstance(_rec, dict) and _rec.get("task_token") and _rec["task_token"] != task_token:
-            return _response(403, {"error": "task_token does not match this gate"})
+            rec = json.loads(s3.get_object(Bucket=RUNS_BUCKET, Key=key)["Body"].read())
+            break
+        except Exception as e:
+            if getattr(e, "response", {}).get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound") \
+                    or e.__class__.__name__ == "NoSuchKey":
+                continue
+            return _response(500, {"error": "gate lookup failed"})
+    if rec is None:
+        return _response(200, {"decision": decision, "agent_id": agent_id, "gate_type": gate_type, "already_resolved": True})
+    if not isinstance(rec, dict) or rec.get("task_token") != task_token:
+        return _response(403, {"error": "task_token does not match this gate"})
 
     # Operator corrective guidance entered at the gate. Persist it to a
     # run-global, accumulating file so the agent-invoker injects it into every

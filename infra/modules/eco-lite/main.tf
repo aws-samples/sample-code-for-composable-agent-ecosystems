@@ -53,11 +53,10 @@ locals {
     ALLOW_ALL_AUTHENTICATED = tostring(var.allow_all_authenticated)
     # Single-eco export = single tenant: access is already gated by THIS eco's own Cognito pool
     # (only users you create can sign in), and there is exactly one ecosystem. The eco YAML still
-    # carries its original PLATFORM `owner` id, which will never match the solo operator's user id
-    # — so runs-api's owner/admin gate would return 403 "Access denied" on GET /runs and every run
-    # operation. DEMO_OPEN_ACCESS lets any authenticated user view + operate runs of this eco
-    # (list/view/resume/redrive/rate/guidance). It does NOT grant user-management/edit (those
-    # lambdas aren't shipped in the export anyway). Correct posture for a self-serve single-eco deploy.
+    # carries its original PLATFORM `owner` id, which never matches the solo operator's user id, so
+    # the owner/admin checks would 403 every run operation. TESSERA_SINGLE_TENANT (below) is what
+    # app/lambdas/auth.py honors to allow any authenticated user of this deployment. DEMO_OPEN_ACCESS
+    # is kept for the Verified Permissions demo policies; no Lambda handler reads it.
     DEMO_OPEN_ACCESS = "true"
     # Single-tenant export: the shared authz helpers (app/lambdas/auth.py) treat any authenticated
     # user of THIS deployment as allowed to launch and operate runs of its one ecosystem, since the

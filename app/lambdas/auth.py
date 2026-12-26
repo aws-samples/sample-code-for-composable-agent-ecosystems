@@ -96,9 +96,10 @@ def can_read_ecosystem(user, acl):
 
 # Session ids are "<ecosystem-id>-<8 hex>" (websocket launch, runs-api resume, optimizer).
 _SESSION_SUFFIX = re.compile(r"-[0-9a-f]{8}\Z")
-# Eval-harness runs (runs-api _eval_launch): eval-<eco id, truncated to 40>-<UTC ts>-<6 hex>.
-_EVAL_SESSION = re.compile(r"\Aeval-(?P<eco>.+)-\d{8}T\d{6}Z-[0-9a-f]{6}\Z")
-_EVAL_ECO_MAX = 40
+# Eval-harness runs (runs-api _eval_launch) are named eval-<eco id, truncated to 40>-<UTC ts>-<6 hex>.
+# The ecosystem id is truncated, so it is NOT parsed from the name: eval runs are resolved through
+# the server-written launcher record (runs/<session>/_owner.json), which stores the full id.
+_EVAL_SESSION = re.compile(r"\Aeval-.+-\d{8}T\d{6}Z-[0-9a-f]{6}\Z")
 
 
 def ecosystem_id_from_session(session_id):
@@ -107,10 +108,7 @@ def ecosystem_id_from_session(session_id):
     if not sid or "/" in sid or ".." in sid:
         return ""
     m = _SESSION_SUFFIX.search(sid)
-    if m:
-        return sid[: m.start()]
-    ev = _EVAL_SESSION.match(sid)
-    return ev.group("eco") if ev else ""
+    return sid[: m.start()] if m else ""
 
 
 def single_tenant():
@@ -125,31 +123,38 @@ def _is_missing_key(err):
     return code in ("NoSuchKey", "404", "NotFound")
 
 
-def write_run_owner(s3_client, runs_bucket, session_id, user_id):
-    """Record who launched a run (runs/<session>/_owner.json). Best effort: a failure is
-    logged and never blocks the launch (the ecosystem owner and admins keep access)."""
+def write_run_owner(s3_client, runs_bucket, session_id, user_id, ecosystem_id=None):
+    """Record who launched a run (runs/<session>/_owner.json), and for runs whose name does not
+    encode the ecosystem (eval runs) the full ecosystem id. Best effort: a failure is logged
+    and never blocks the launch (the ecosystem owner and admins keep access)."""
     if not (runs_bucket and session_id and user_id):
         return
+    rec = {"user_id": user_id}
+    if ecosystem_id:
+        rec["ecosystem_id"] = str(ecosystem_id)
     try:
         s3_client.put_object(
             Bucket=runs_bucket, Key=f"runs/{session_id}/_owner.json",
-            Body=json.dumps({"user_id": user_id}).encode("utf-8"), ContentType="application/json",
+            Body=json.dumps(rec).encode("utf-8"), ContentType="application/json",
         )
     except Exception as e:  # noqa: BLE001
         print(f"[auth] failed to record run owner for {session_id}: {type(e).__name__}: {e}")
 
 
-def _read_run_owner(s3_client, runs_bucket, session_id):
+def _read_run_marker(s3_client, runs_bucket, session_id):
+    """The launcher record as {"user_id", "ecosystem_id"} (empty strings when absent)."""
+    empty = {"user_id": "", "ecosystem_id": ""}
     try:
         obj = s3_client.get_object(Bucket=runs_bucket, Key=f"runs/{session_id}/_owner.json")
     except Exception as e:  # noqa: BLE001
         if _is_missing_key(e) or e.__class__.__name__ == "NoSuchKey":
-            return ""
+            return empty
         raise
     try:
-        return str((json.loads(obj["Body"].read()) or {}).get("user_id") or "")
+        rec = json.loads(obj["Body"].read()) or {}
+        return {"user_id": str(rec.get("user_id") or ""), "ecosystem_id": str(rec.get("ecosystem_id") or "")}
     except (ValueError, AttributeError):
-        return ""
+        return empty
 
 
 def can_access_run(user, s3_client, ecosystems_bucket, runs_bucket, session_id, expected_eco_id=None):
@@ -157,22 +162,36 @@ def can_access_run(user, s3_client, ecosystems_bucket, runs_bucket, session_id, 
     (runs/<session>/_owner.json), or the owner of the run's ecosystem. Fails closed: an
     unparseable session id, a missing ecosystem, or an ownerless/platform ecosystem with
     no matching launcher denies a non-admin. S3 errors other than a missing key propagate
-    so callers return 500 rather than allow."""
+    so callers return 500 rather than allow.
+
+    Normal runs are named "<eco>-<8hex>", so the ecosystem comes from the name. Eval runs
+    (eval-<eco[:40]>-<ts>-<6hex>) truncate the id, so their ecosystem comes from the
+    launcher record only; an eval run with no record is admin-only."""
     if is_admin(user):
         return True
     uid = user.get("user_id") or ""
-    eco_id = ecosystem_id_from_session(session_id)
-    if not uid or not eco_id:
+    sid = str(session_id or "")
+    if not uid or not sid or "/" in sid or ".." in sid:
+        return False
+    marker = None
+    if _EVAL_SESSION.match(sid):
+        if single_tenant():
+            return True
+        if not runs_bucket:
+            return False
+        marker = _read_run_marker(s3_client, runs_bucket, sid)
+        eco_id = marker["ecosystem_id"]
+    else:
+        eco_id = ecosystem_id_from_session(sid)
+    if not eco_id:
         return False
     if expected_eco_id is not None and eco_id != expected_eco_id:
-        # Eval run names carry the ecosystem id truncated to 40 chars; accept them only when
-        # the full id fits, so two long ids sharing a 40-char prefix cannot be confused.
-        if not (_EVAL_SESSION.match(str(session_id)) and len(expected_eco_id) <= _EVAL_ECO_MAX
-                and eco_id == expected_eco_id):
-            return False
+        return False
     if single_tenant():
         return True
-    if runs_bucket and _read_run_owner(s3_client, runs_bucket, session_id) == uid:
+    if marker is None and runs_bucket:
+        marker = _read_run_marker(s3_client, runs_bucket, sid)
+    if marker and marker["user_id"] == uid:
         return True
     if not ecosystems_bucket:
         return False

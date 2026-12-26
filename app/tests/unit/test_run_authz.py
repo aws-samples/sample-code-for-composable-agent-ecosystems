@@ -464,30 +464,60 @@ def test_export_restricted_mode_is_fail_closed_for_ownerless(s3, monkeypatch):
 EVAL_SESSION = "eval-alice-private-20260101T000000Z-abc123"
 
 
-def test_session_parsing_handles_eval_names_and_trailing_newline():
+def test_session_parsing_does_not_derive_ecosystem_from_eval_names():
     import auth
-    assert auth.ecosystem_id_from_session(EVAL_SESSION) == "alice-private"
     assert auth.ecosystem_id_from_session("x-0a1b2c3d\n") == ""
-    assert auth.ecosystem_id_from_session("eval-x-20260101T000000Z-abc123\n") == ""
+    # eval names truncate the ecosystem id, so it is never parsed out of them
+    assert auth.ecosystem_id_from_session(EVAL_SESSION) == ""
 
 
-def test_eval_run_access_for_owner_only(s3, monkeypatch):
+def _put_marker(s3, session, user, eco=None):
+    rec = {"user_id": user, **({"ecosystem_id": eco} if eco else {})}
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{session}/_owner.json", Body=json.dumps(rec).encode())
+
+
+def test_eval_run_access_goes_through_launcher_record(s3, monkeypatch):
     import auth
-    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{EVAL_SESSION}/a1/output.txt", Body=b"eval out")
     owner, other = {"user_id": "alice", "groups": []}, {"user_id": "mallory", "groups": []}
     args = (s3, ECO_BUCKET, RUNS_BUCKET, EVAL_SESSION)
+    # no record: admin-only (no ecosystem can be derived from the truncated name)
+    assert auth.can_access_run(owner, *args, expected_eco_id="alice-private") is False
+    _put_marker(s3, EVAL_SESSION, "alice", "alice-private")
     assert auth.can_access_run(owner, *args, expected_eco_id="alice-private") is True
     assert auth.can_access_run(other, *args, expected_eco_id="alice-private") is False
-    assert auth.can_access_run(owner, *args, expected_eco_id="mallory-eco") is False
-    # an ecosystem id longer than the 40-char truncation cannot be matched from an eval name
-    long_id = "a" * 41
-    sess = f"eval-{'a' * 40}-20260101T000000Z-abc123"
-    assert auth.can_access_run(owner, s3, ECO_BUCKET, RUNS_BUCKET, sess, expected_eco_id=long_id) is False
+    assert auth.can_access_run(owner, *args, expected_eco_id="mallory-eco") is False  # record binds the ecosystem
+    # a non-launcher who owns the recorded ecosystem is allowed
+    _put_marker(s3, EVAL_SESSION, "bob", "alice-private")
+    assert auth.can_access_run(owner, *args) is True
+    assert auth.can_access_run(other, *args) is False
+
+
+def test_eval_run_with_long_ecosystem_id(s3):
+    import auth
+    long_id = "a" * 45
+    s3.put_object(Bucket=ECO_BUCKET, Key=f"ecosystems/{long_id}.yaml", Body=b"owner: alice\necosystem:\n  name: L\nagents: []\n")
+    sess = f"eval-{long_id[:40]}-20260101T000000Z-abc123"
+    _put_marker(s3, sess, "bob", long_id)
+    owner, other = {"user_id": "alice", "groups": []}, {"user_id": "mallory", "groups": []}
+    assert auth.can_access_run(owner, s3, ECO_BUCKET, RUNS_BUCKET, sess, expected_eco_id=long_id) is True
+    assert auth.can_access_run(other, s3, ECO_BUCKET, RUNS_BUCKET, sess, expected_eco_id=long_id) is False
+    # a different ecosystem sharing the 40-char prefix cannot claim it
+    sibling = "a" * 40 + "zzzzz"
+    assert auth.can_access_run(owner, s3, ECO_BUCKET, RUNS_BUCKET, sess, expected_eco_id=sibling) is False
+
+
+def test_runs_api_eval_route_and_launch_records_owner(s3, monkeypatch):
     mod = _load("runs-api", monkeypatch)
-    assert _runs(mod, ALICE, "alice-private", EVAL_SESSION, "/manifest") is not None
     monkeypatch.setattr(mod, "_manifest", lambda eco, ex: mod._resp(200, {"ok": True}))
+    _put_marker(s3, EVAL_SESSION, "alice", "alice-private")
     assert _runs(mod, ALICE, "alice-private", EVAL_SESSION, "/manifest")["statusCode"] == 200
     assert _runs(mod, MALLORY, "alice-private", EVAL_SESSION, "/manifest")["statusCode"] == 403
+    monkeypatch.setattr(mod, "_eval_state_machine_arn", lambda eco: "arn:aws:states:us-east-1:123456789012:stateMachine:x")
+    monkeypatch.setattr(mod.sfn, "start_execution", lambda **k: {"executionArn": "arn:x"})
+    r = mod._eval_launch("alice-private", {}, {"user_id": "alice", "groups": []})
+    name = json.loads(r["body"])["exec_name"]
+    rec = json.loads(s3.get_object(Bucket=RUNS_BUCKET, Key=f"runs/{name}/_owner.json")["Body"].read())
+    assert rec == {"user_id": "alice", "ecosystem_id": "alice-private"}
 
 
 def test_single_tenant_allows_authenticated_operator(s3, monkeypatch):
@@ -510,7 +540,7 @@ def test_run_authz_fails_closed_on_s3_error(s3, monkeypatch):
     assert _gate(gate, MALLORY, body={"task_token": "t", "decision": "stop"})["statusCode"] == 500
 
 
-def test_gate_decision_scopes_payload_key_and_token(s3, monkeypatch):
+def test_gate_decision_scopes_payload_key_and_requires_matching_gate_record(s3, monkeypatch):
     mod = _load("gate-decision", monkeypatch)
     sent = []
     monkeypatch.setattr(mod.sfn, "send_task_success", lambda **k: sent.append(k))
@@ -522,11 +552,33 @@ def test_gate_decision_scopes_payload_key_and_token(s3, monkeypatch):
     assert r["statusCode"] == 400 and sent == []
     assert _gate(mod, ALICE, body={**base, "payload_key": f"runs/{SESSION}/../x.json"})["statusCode"] == 400
     assert _gate(mod, ALICE, body={**base, "agent_id": "../mallory-eco-0a1b2c3d/a1"})["statusCode"] == 400
-    # a gate record issued with a different token cannot be resolved with this one
+    assert _gate(mod, ALICE, body={k: v for k, v in base.items() if k != "agent_id"})["statusCode"] == 400
+    # no gate record for this run/agent: a foreign token is never sent to Step Functions
+    r = _gate(mod, ALICE, body=base)
+    assert r["statusCode"] == 200 and json.loads(r["body"]).get("already_resolved") is True and sent == []
+    # a record issued with a different token cannot be resolved with this one
     s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{SESSION}/a1/gate_decision.json", Body=b'{"task_token": "real-token"}')
     assert _gate(mod, ALICE, body=base)["statusCode"] == 403 and sent == []
-    assert _gate(mod, ALICE, body={**base, "task_token": "real-token", "payload_key": f"runs/{SESSION}/a1/gate_payload.json"})["statusCode"] == 200
-    assert len(sent) == 1
+    # record without a token never matches
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{SESSION}/a1/gate_decision.json", Body=b'{}')
+    assert _gate(mod, ALICE, body=base)["statusCode"] == 403 and sent == []
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{SESSION}/a1/gate_decision.json", Body=b'{"task_token": "real-token"}')
+    ok = _gate(mod, ALICE, body={**base, "task_token": "real-token", "payload_key": f"runs/{SESSION}/a1/gate_payload.json"})
+    assert ok["statusCode"] == 200 and len(sent) == 1
+
+
+def test_gate_decision_reads_sanitized_gate_record_and_fails_closed(s3, monkeypatch):
+    mod = _load("gate-decision", monkeypatch)
+    sent = []
+    monkeypatch.setattr(mod.sfn, "send_task_success", lambda **k: sent.append(k))
+    monkeypatch.setattr(mod.sfn, "send_task_failure", lambda **k: sent.append(k))
+    # agent-invoker writes the record with sanitized ids ("a.b" -> "a-b")
+    s3.put_object(Bucket=RUNS_BUCKET, Key=f"runs/{SESSION}/a-b/gate_decision.json", Body=b'{"task_token": "t1"}')
+    body = {"task_token": "t1", "decision": "stop", "agent_id": "a.b", "gate_type": "citation"}
+    assert _gate(mod, ALICE, body=body)["statusCode"] == 200 and len(sent) == 1
+    assert _gate(mod, ALICE, body={**body, "task_token": "other"})["statusCode"] == 403
+    monkeypatch.setattr(mod.s3, "get_object", lambda **k: (_ for _ in ()).throw(RuntimeError("s3 down")))
+    assert _gate(mod, ALICE, body=body)["statusCode"] == 500
 
 
 def test_presign_upload_run_keys_stay_in_one_segment(s3, monkeypatch):

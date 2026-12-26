@@ -192,7 +192,7 @@ def handler(event, context):
                     _lbody = json.loads(event.get("body") or "{}")
                 except Exception:
                     _lbody = {}
-                return _eval_launch(eco_id, _lbody if isinstance(_lbody, dict) else {})
+                return _eval_launch(eco_id, _lbody if isinstance(_lbody, dict) else {}, user)
             return _eval_status(eco_id)
         # POST /runs/{execName}/redrive — initiate redrive
         if method == "POST" and exec_name and "redrive" in path:
@@ -301,7 +301,7 @@ def _clamp_int(v, lo, hi):
     return max(lo, min(hi, n))
 
 
-def _eval_launch(eco_id: str, body: dict | None = None) -> dict:
+def _eval_launch(eco_id: str, body: dict | None = None, user: dict | None = None) -> dict:
     """Start an evaluation run of the eco's Eval State Machine (spec §5). Returns
     404 if the eco has no Eval SM (no approved `evaluation:` block yet).
 
@@ -329,6 +329,8 @@ def _eval_launch(eco_id: str, body: dict | None = None) -> dict:
                                   input=json.dumps({"overrides": overrides}))
     except Exception as e:
         return _resp(500, {"error": f"failed to start eval run: {str(e)[:200]}"})
+    # Eval names truncate the ecosystem id, so record the launcher AND the full id for authorization.
+    write_run_owner(s3, RUNS_BUCKET, exec_name, (user or {}).get("user_id"), ecosystem_id=eco_id)
     return _resp(200, {"started": True, "eco_id": eco_id, "overrides": overrides,
                        "execution_arn": res["executionArn"], "exec_name": exec_name})
 
