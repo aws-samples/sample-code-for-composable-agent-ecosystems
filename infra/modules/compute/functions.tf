@@ -106,8 +106,9 @@ locals {
     "mission-console" = {
       timeout = 300, memory = 256
       env = {
-        MISSION_MODEL_ID  = var.models["builder"]
-        CONNECTIONS_TABLE = var.connections_table_name
+        MISSION_MODEL_ID    = var.models["builder"]
+        CONNECTIONS_TABLE   = var.connections_table_name
+        TESSERA_RUNS_BUCKET = var.runs_bucket_name
       }
     }
     "suggest-agent" = { timeout = 60, memory = 256, env = {} }

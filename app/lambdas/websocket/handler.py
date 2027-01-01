@@ -10,7 +10,7 @@ import uuid
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import write_run_owner, can_access_run, can_modify_ecosystem, load_ecosystem_acl, is_direct_invoke, single_tenant
+from auth import attachment_location, can_use_attachment, write_run_owner, can_access_run, can_modify_ecosystem, load_ecosystem_acl, is_direct_invoke, single_tenant
 
 # Non-sensitive resource configuration (no secrets in env vars)
 CONNECTIONS_TABLE = os.environ["CONNECTIONS_TABLE"]
@@ -87,9 +87,10 @@ def _load_attachment_block(attachments):
     for a in attachments:
         name = (a.get("name") or "").strip()
         ref = a.get("ref") or a.get("content") or ""
-        if not name or not isinstance(ref, str) or not ref.startswith("s3://"):
+        loc = attachment_location(ref, RUNS_BUCKET)
+        if not name or not loc:
             continue
-        bucket, _, key = ref[5:].partition("/")
+        bucket, key = loc
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         descr = ""
         try:
@@ -326,6 +327,24 @@ def on_launch(connection_id, event):
     if not (acl["platform"] or single_tenant() or can_modify_ecosystem(_user_from_claims(claims), acl)):
         return {"statusCode": 403, "body": "Not allowed to run this ecosystem"}
 
+    # Attachment refs come from the client. Accept only this deployment's own run uploads
+    # (s3://<runs bucket>/<draft>/inputs/<file>); anything else could point the run at another
+    # user's objects, which the attachment download route would then presign.
+    safe_attachments = []
+    for a in attachments if isinstance(attachments, list) else [None]:
+        ref = (a.get("ref") or a.get("content") or "") if isinstance(a, dict) else ""
+        if not isinstance(a, dict) or not isinstance(a.get("name", ""), str) or not attachment_location(ref, RUNS_BUCKET):
+            return {"statusCode": 400, "body": "Invalid attachment reference"}
+        safe_attachments.append({"name": a.get("name", ""), "ref": ref})
+    try:
+        if not all(can_use_attachment(_user_from_claims(claims), s3, RUNS_BUCKET, a["ref"], acl)
+                   for a in safe_attachments):
+            return {"statusCode": 403, "body": "Attachment not allowed"}
+    except Exception as e:  # noqa: BLE001 — fail closed
+        print(f"[authz] attachment check failed: {type(e).__name__}: {e}")
+        return {"statusCode": 500, "body": "authorization check failed"}
+    attachments = safe_attachments
+
     # Record the launcher so run-artifact / gate-decision / runs-api can authorize them.
     write_run_owner(s3, RUNS_BUCKET, session_id, user_id)
 
@@ -376,11 +395,9 @@ def on_launch(connection_id, event):
     # at runs/<session_id>/_attachments.json (same runs bucket the refs point at).
     if attachments:
         try:
-            _first = next((a.get("ref") for a in attachments if str(a.get("ref", "")).startswith("s3://")), "")
-            if _first:
-                _bkt = _first[5:].split("/", 1)[0]
+            if RUNS_BUCKET:
                 s3.put_object(
-                    Bucket=_bkt, Key=f"runs/{session_id}/_attachments.json",
+                    Bucket=RUNS_BUCKET, Key=f"runs/{session_id}/_attachments.json",
                     Body=json.dumps([{"name": a.get("name"), "ref": a.get("ref")} for a in attachments]).encode("utf-8"),
                     ContentType="application/json",
                 )

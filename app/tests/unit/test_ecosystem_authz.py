@@ -193,6 +193,7 @@ def test_presign_ecosystem_upload_gated(s3, monkeypatch):
 
 
 def test_presign_run_attachment_not_gated_by_ecosystem(s3, monkeypatch):
+    s3.create_bucket(Bucket="runs-bucket")  # run uploads record the draft's uploader in the runs bucket
     mod = _load("presign-upload", monkeypatch, {"RUNS_BUCKET": "runs-bucket"})
     body = {"filename": "x.txt", "sessionId": "sess-1", "type": "run"}
     assert mod.handler(_ev(MALLORY, body), None)["statusCode"] == 200

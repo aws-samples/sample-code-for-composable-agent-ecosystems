@@ -2,7 +2,7 @@
 import os, re, json, sys, boto3, uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl
+from auth import require_auth, can_modify_ecosystem, load_ecosystem_acl, claim_upload_draft
 
 ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
 RUNS_BUCKET = os.environ.get("RUNS_BUCKET", "")
@@ -85,6 +85,15 @@ def handler(event, context):
             return resp({"error": "Ecosystem not found"}, 404)
         if not can_modify_ecosystem(user, acl):
             return resp({"error": "Only the owner or an admin can upload files to this ecosystem"}, 403)
+
+    # Run attachments: the first uploader owns the draft id. A draft id is chosen by the client, so
+    # without this another user could upload into (or later reference) someone else's draft.
+    if file_type == "run":
+        try:
+            if not claim_upload_draft(s3, RUNS_BUCKET, session_id, user["user_id"]):
+                return resp({"error": "This upload session belongs to another user"}, 403)
+        except Exception as e:
+            return resp({"error": f"upload authorization failed: {str(e)[:200]}"}, 500)
 
     # Generate presigned PUT URL
     presigned_url = s3.generate_presigned_url(

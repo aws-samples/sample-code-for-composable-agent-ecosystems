@@ -199,6 +199,111 @@ def can_access_run(user, s3_client, ecosystems_bucket, runs_bucket, session_id, 
     return acl["exists"] and can_modify_ecosystem(user, acl)
 
 
+# Run attachments are uploaded by presign-upload to "<draftId>/inputs/<filename>" at the top of
+# the runs bucket. A ref is trusted only when it has exactly that shape in that bucket.
+_DRAFT_ID = re.compile(r"\A[A-Za-z0-9_-]{1,100}\Z")
+_RESERVED_ROOTS = frozenset({"runs", "guidance", "evaluations", "ecosystems"})
+
+
+def attachment_location(ref, runs_bucket):
+    """(bucket, key) for a client-supplied attachment ref, or None when it is not an upload
+    in the runs bucket. Accepts only s3://<runs bucket>/<draftId>/inputs/<filename>, so a ref
+    cannot name the ecosystems bucket, another bucket, or runs/, guidance/, ecosystems/ keys.
+    Fails closed when the runs bucket is not configured."""
+    if not (runs_bucket and isinstance(ref, str) and ref.startswith("s3://")):
+        return None
+    bucket, _, key = ref[5:].partition("/")
+    if bucket != runs_bucket:
+        return None
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None
+    draft, inputs, fname = parts
+    if not _DRAFT_ID.match(draft) or draft in _RESERVED_ROOTS or inputs != "inputs":
+        return None
+    if not fname or len(fname) > 255 or fname in (".", "..") or "\\" in fname \
+            or any(ord(c) < 32 for c in fname):
+        return None
+    return bucket, key
+
+
+def _uploader_key(draft):
+    return f"{draft}/_uploader.json"
+
+
+def _read_uploader(s3_client, runs_bucket, draft):
+    """user_id that owns an upload draft (<draft>/_uploader.json), "" when there is no record.
+    Other S3 errors propagate so callers fail closed."""
+    try:
+        obj = s3_client.get_object(Bucket=runs_bucket, Key=_uploader_key(draft))
+    except s3_client.exceptions.NoSuchKey:
+        return ""
+    try:
+        return str((json.loads(obj["Body"].read()) or {}).get("user_id") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def claim_upload_draft(s3_client, runs_bucket, draft, user_id):
+    """Bind an upload draft id to its first uploader. True when user_id owns the draft
+    afterwards; False when another user owns it or the draft already holds files with no
+    record (uploaded before draft ownership existed), which nobody can claim by uploading."""
+    if not (runs_bucket and draft and user_id):
+        return False
+    owner = _read_uploader(s3_client, runs_bucket, draft)
+    if owner:
+        return owner == user_id
+    if s3_client.list_objects_v2(Bucket=runs_bucket, Prefix=f"{draft}/", MaxKeys=1).get("KeyCount"):
+        return False
+    try:
+        s3_client.put_object(Bucket=runs_bucket, Key=_uploader_key(draft), IfNoneMatch="*",
+                             Body=json.dumps({"user_id": user_id}).encode("utf-8"),
+                             ContentType="application/json")
+    except Exception as e:  # noqa: BLE001 — lost a race: whoever wrote first owns the draft
+        code = str((getattr(e, "response", None) or {}).get("Error", {}).get("Code", ""))
+        if code not in ("PreconditionFailed", "ConditionalRequestConflict"):
+            raise
+        return _read_uploader(s3_client, runs_bucket, draft) == user_id
+    return True
+
+
+def can_use_attachment(user, s3_client, runs_bucket, ref, acl=None):
+    """True when the caller may attach this ref to a run or planner turn: the ref must be a run
+    upload (attachment_location) and the draft must be the caller's own or the caller an admin.
+    Drafts with no uploader record (uploaded before ownership was recorded) are usable only by
+    the owner of the ecosystem in `acl` (or anyone in a single-tenant deployment).
+    S3 errors other than a missing record propagate, so callers fail closed."""
+    loc = attachment_location(ref, runs_bucket)
+    if not loc:
+        return False
+    if is_admin(user):
+        return True
+    uid = user.get("user_id") or ""
+    if not uid:
+        return False
+    owner = _read_uploader(s3_client, runs_bucket, loc[1].split("/", 1)[0])
+    if owner:
+        return owner == uid
+    if single_tenant():
+        return True
+    return bool(acl) and acl.get("exists", True) and can_modify_ecosystem(user, acl)
+
+
+def usable_attachments(user, s3_client, runs_bucket, attachments):
+    """The subset of client-supplied attachments the caller may use in a planner turn (no
+    ecosystem context, so drafts without an uploader record are excluded). Errors drop the item."""
+    out = []
+    for a in attachments if isinstance(attachments, list) else []:
+        if not isinstance(a, dict):
+            continue
+        try:
+            if can_use_attachment(user, s3_client, runs_bucket, a.get("ref") or a.get("content") or "", None):
+                out.append(a)
+        except Exception as e:  # noqa: BLE001
+            print(f"[authz] attachment check failed: {type(e).__name__}: {e}")
+    return out
+
+
 def auth_error_response(status=401, message="Unauthorized"):
     """Return an API Gateway-compatible error response."""
     return {

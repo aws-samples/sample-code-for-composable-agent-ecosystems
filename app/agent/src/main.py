@@ -117,6 +117,31 @@ TESSERA_RUNS_BUCKET = os.environ.get("TESSERA_RUNS_BUCKET", "")
 
 _RUNS_S3_CLIENT = {"c": None}
 
+_ATTACH_DRAFT_RE = re.compile(r"\A[A-Za-z0-9_-]{1,100}\Z")
+_ATTACH_RESERVED_ROOTS = frozenset({"runs", "guidance", "evaluations", "ecosystems"})
+
+
+def _attachment_location(ref):
+    """(bucket, key) when ref is s3://<runs bucket>/<draftId>/inputs/<filename>, else None.
+    The manifest holds client-supplied refs, so read_attachment must never follow a ref to
+    another bucket or to any other prefix (ecosystem files, builder chats, other runs).
+    Mirrors auth.attachment_location in the Lambda shared layer."""
+    if not (TESSERA_RUNS_BUCKET and isinstance(ref, str) and ref.startswith("s3://")):
+        return None
+    bucket, _, key = ref[5:].partition("/")
+    if bucket != TESSERA_RUNS_BUCKET:
+        return None
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None
+    draft, inputs, fname = parts
+    if not _ATTACH_DRAFT_RE.match(draft) or draft in _ATTACH_RESERVED_ROOTS or inputs != "inputs":
+        return None
+    if not fname or len(fname) > 255 or fname in (".", "..") or "\\" in fname \
+            or any(ord(c) < 32 for c in fname):
+        return None
+    return bucket, key
+
 
 def _runs_s3():
     """Lazy, cached S3 client for reading run attachments (read_attachment tool)."""
@@ -1898,10 +1923,11 @@ def build_tools(tool_names: list, a2ui_sink: list, agent_id: str, memory_config:
                 "error": "file_not_found", "requested": filename, "available_files": names}))
         ref = match.get("ref") or ""
         name = match.get("name") or filename
-        if not ref.startswith("s3://"):
+        loc = _attachment_location(ref)
+        if not loc:
             return _budget_decorate("read_attachment", json.dumps({
                 "error": "unreadable_ref", "file": name}))
-        bucket, _, key = ref[5:].partition("/")
+        bucket, key = loc
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         text = ""
         try:

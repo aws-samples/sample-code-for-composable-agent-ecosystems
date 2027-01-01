@@ -18,6 +18,10 @@ import time
 import boto3
 import yaml
 
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import attachment_location
+
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 RUNS_BUCKET = os.environ.get("RUNS_BUCKET", "")
 ECOSYSTEMS_BUCKET = os.environ.get("ECOSYSTEMS_BUCKET", "")
@@ -113,9 +117,10 @@ def _load_attachments_text(session_id, max_chars=120_000):
     for a in atts:
         ref = str(a.get("ref", ""))
         name = a.get("name", "attachment")
-        if not ref.startswith("s3://"):
+        loc = attachment_location(ref, RUNS_BUCKET)
+        if not loc:
             continue
-        bkt, _, key = ref[5:].partition("/")
+        bkt, key = loc
         text = ""
         for candidate in (key + ".extracted.txt", key):  # prefer extracted text; fall back to raw
             try:

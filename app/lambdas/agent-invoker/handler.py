@@ -21,6 +21,10 @@ import threading
 import boto3
 import yaml
 
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import attachment_location
+
 # AWS Step Functions, Amazon Bedrock, and Amazon S3 configuration
 # Note: These are non-sensitive resource identifiers, not secrets.
 # Secrets (API keys, client secrets) are retrieved via AgentCore Identity Token Vault.
@@ -190,9 +194,9 @@ def _swap_doc_refs(content: str, session_id: str) -> str:
         for a in (json.loads(obj["Body"].read()) or []):
             name = (a.get("name") or "").strip()
             ref = a.get("ref") or a.get("content") or ""
-            if name and isinstance(ref, str) and ref.startswith("s3://"):
-                b, _, k = ref[5:].partition("/")
-                inputs[name] = (b, k)
+            loc = attachment_location(ref, RUNS_BUCKET)
+            if name and loc:
+                inputs[name] = loc
     except Exception as e:
         print(f"WARN: no _attachments.json for {session_id}: {type(e).__name__}")
     if not inputs or ("tessera-doc://" not in content and not any(fn in content for fn in inputs)):

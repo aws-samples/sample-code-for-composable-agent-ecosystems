@@ -35,7 +35,7 @@ import hashlib
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from auth import require_auth, is_admin, can_modify_ecosystem, load_ecosystem_acl, can_access_run, write_run_owner, ecosystem_id_from_session, single_tenant
+from auth import can_use_attachment, attachment_location, require_auth, is_admin, can_modify_ecosystem, load_ecosystem_acl, can_access_run, write_run_owner, ecosystem_id_from_session, single_tenant
 import pricing  # shared model price table / cost estimate (spec-run-tuning §5.1)
 
 import boto3
@@ -94,7 +94,7 @@ def _get_ecosystem_owner(eco_id: str) -> str:
         return ""
 
 
-def _presign_attachment(exec_name: str, name):
+def _presign_attachment(exec_name: str, name, user=None, eco_id=""):
     """Presigned INLINE GET URL for an uploaded run INPUT file, so both the technical
     and business run views can open the original document. Resolves name→ref from
     runs/<sid>/_attachments.json ([{name, ref(s3Uri)}]) — the same manifest agent-invoker
@@ -113,13 +113,20 @@ def _presign_attachment(exec_name: str, name):
             break
     if not ref:
         return _resp(404, {"error": "attachment not found"})
-    # ref is an s3://bucket/key URI (falls back to the runs bucket + bare key).
-    if ref.startswith("s3://"):
-        bucket, _, key = ref[len("s3://"):].partition("/")
-    else:
-        bucket, key = RUNS_BUCKET, ref
-    if not (bucket and key):
+    # Only sign this deployment's own run uploads (s3://<runs bucket>/<draft>/inputs/<file>).
+    # The manifest holds client-supplied refs, so never sign an arbitrary bucket/key.
+    loc = attachment_location(ref, RUNS_BUCKET)
+    if not loc:
         return _resp(404, {"error": "attachment ref malformed"})
+    # The draft must also belong to the caller (or the caller is an admin). Drafts with no
+    # uploader record (older runs) open only for the ecosystem owner or an admin.
+    try:
+        acl = load_ecosystem_acl(s3, ECOSYSTEMS_BUCKET, eco_id) if (ECOSYSTEMS_BUCKET and eco_id) else None
+        if not can_use_attachment(user or {}, s3, RUNS_BUCKET, ref, acl):
+            return _resp(403, {"error": "Access denied"})
+    except Exception as e:
+        return _resp(500, {"error": f"authorization check failed: {str(e)[:200]}"})
+    bucket, key = loc
     import mimetypes
     ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
     try:
@@ -211,7 +218,7 @@ def handler(event, context):
         # GET /runs/{execName}/attachment?name=<name> — presigned inline URL to an uploaded
         # INPUT file, so the technical + business run views can open the source document.
         if method == "GET" and exec_name and path.rstrip("/").endswith("/attachment"):
-            return _presign_attachment(exec_name, (event.get("queryStringParameters") or {}).get("name"))
+            return _presign_attachment(exec_name, (event.get("queryStringParameters") or {}).get("name"), user, eco_id)
         # POST /runs/{execName}/rating — human quality rating (spec-run-tuning §6.3)
         if method == "POST" and exec_name and path.rstrip("/").endswith("/rating"):
             try:

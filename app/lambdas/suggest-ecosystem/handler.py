@@ -13,7 +13,11 @@ import json
 import re
 import uuid
 import boto3
+import sys
 import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from auth import attachment_location, get_user_from_event, usable_attachments
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 WS_ENDPOINT = os.environ.get("WS_ENDPOINT", "")
@@ -1377,7 +1381,12 @@ def _enrich_attachments(attachments):
         item = {"name": name, "ref": ref}
         if not isinstance(ref, str) or not ref.startswith("s3://"):
             out.append(item); continue
-        bucket, _, key = ref[5:].partition("/")
+        loc = attachment_location(ref, RUNS_BUCKET)
+        if not loc:
+            item["ref"] = ""
+            item["note"] = "attachment reference not accepted"
+            out.append(item); continue
+        bucket, key = loc
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         # 1) classification summary (if file-classify already wrote meta)
         try:
@@ -1993,7 +2002,9 @@ def handler(event, context):
         history = body.get("history", []) or []
         mission_state = body.get("mission_state", {}) or {}
         eco_context = body.get("eco_context", {}) or {}
-        attachments = body.get("attachments", []) or []
+        # Only attachments the caller uploaded themselves (or an admin) reach the planner.
+        attachments = usable_attachments(get_user_from_event(event), boto3.client("s3", region_name=REGION),
+                                         RUNS_BUCKET, body.get("attachments", []) or [])
         if not client_id:
             try:
                 return _resp(200, converse_mission(history, message, mission_state, eco_context, attachments))

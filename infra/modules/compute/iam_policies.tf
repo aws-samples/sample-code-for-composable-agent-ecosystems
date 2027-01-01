@@ -262,6 +262,10 @@ resource "aws_iam_role_policy" "presign_upload" {
       # makes a missing key return NoSuchKey (404) instead of AccessDenied.
       { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.ecosystems_bucket_arn}/ecosystems/*"] },
       { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.ecosystems_bucket_arn] },
+      # Upload-draft ownership: read/claim <draft>/_uploader.json and check whether a draft
+      # already holds files (ListBucket also makes a missing record a 404, not AccessDenied).
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${var.runs_bucket_arn}/*/_uploader.json"] },
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = [var.runs_bucket_arn] },
     ]
   })
 }
